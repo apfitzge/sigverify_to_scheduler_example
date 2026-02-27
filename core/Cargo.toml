@@ -8,6 +8,8 @@ shaq = { workspace = true }
 rts-alloc = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
 ingress_sigverify_types = { workspace = true }
 sigverify_scheduler_types = { workspace = true }
 scheduler_worker_types = { workspace = true }

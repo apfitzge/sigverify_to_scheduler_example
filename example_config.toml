@@ -1,0 +1,21 @@
+# Global allocator shared-memory size in bytes.
+allocator_size = 67108864
+
+[ingress]
+# Binary path or name (resolved via PATH if not an absolute/relative path).
+binary = "ingress"
+# Queue size in elements (rounded up to next power-of-two).
+output_queue_size = 1048576
+
+[sigverify]
+binary = "sigverify"
+output_queue_size = 1048576
+
+[scheduler]
+binary = "scheduler"
+# Number of scheduler<->worker queue pairs.
+num_workers = 4
+# scheduler -> worker queue size in elements.
+output_queue_size = 4096
+# worker -> scheduler queue size in elements.
+response_queue_size = 4096

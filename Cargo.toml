@@ -11,6 +11,8 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
 shaq = { git = "https://github.com/anza-xyz/shaq.git", rev = "9e8c939e6149fb2e6a7570f84bef67f5421bbc68" }
 rts-alloc = { git = "https://github.com/anza-xyz/rts-alloc.git", rev = "f4634ad9e25cc6ce1abd7d80e1c72683b57df509" }
 clap = { version = "4.5.31", features = ["derive"] }
