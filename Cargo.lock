@@ -226,8 +226,10 @@ dependencies = [
  "clap",
  "libc",
  "rts-alloc",
+ "scheduler_worker_types",
  "shaq",
  "signal-hook",
+ "sigverify_scheduler_types",
 ]
 
 [[package]]

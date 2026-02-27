@@ -1,11 +1,18 @@
 use clap::Parser;
+use rts_alloc::Allocator;
+use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerToSchdulerMessage};
+use shaq::mpmc::Consumer as MpmcConsumer;
+use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
+use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
+use std::fs::File;
+use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(name = "scheduler")]
@@ -87,6 +94,8 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    const INPUT_BATCH_SIZE: usize = 16;
+
     let args = Args::parse();
 
     if args.num_workers == 0 {
@@ -94,21 +103,158 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let stream = connect_uds(&args.uds_path)?;
-    let expected_fds = 1 + args.num_workers + args.num_workers;
-    let fds = recv_fds(stream.as_raw_fd(), expected_fds)?;
+    let expected_fds = 2 + args.num_workers + args.num_workers;
+    let mut fds = recv_fds(stream.as_raw_fd(), expected_fds)?;
     println!(
-        "scheduler received shared fds: sigverify_queue_fd={}, scheduler_to_worker_fds={}, worker_to_scheduler_fds={}",
+        "scheduler received shared fds: allocator_fd={}, sigverify_queue_fd={}, scheduler_to_worker_fds={}, worker_to_scheduler_fds={}",
         fds[0].as_raw_fd(),
+        fds[1].as_raw_fd(),
         args.num_workers,
         args.num_workers
     );
+
+    let allocator_file = File::from(fds.remove(0));
+    let sigverify_scheduler_queue_file = File::from(fds.remove(0));
+    let scheduler_to_worker_files: Vec<File> = fds
+        .drain(0..args.num_workers)
+        .map(File::from)
+        .collect();
+    let worker_to_scheduler_files: Vec<File> = fds.into_iter().map(File::from).collect();
+
+    let allocator = Allocator::join(&allocator_file)?;
+    let sigverify_scheduler_queue =
+        unsafe { MpmcConsumer::<SigverifySchedulerMessage>::join(&sigverify_scheduler_queue_file)? };
+    let mut scheduler_to_worker_queues: Vec<SpscProducer<SchedulerToWorkerMessage>> =
+        scheduler_to_worker_files
+            .iter()
+            .map(|f| unsafe { SpscProducer::<SchedulerToWorkerMessage>::join(f) })
+            .collect::<Result<Vec<_>, _>>()?;
+    let mut worker_to_scheduler_queues: Vec<SpscConsumer<WorkerToSchdulerMessage>> =
+        worker_to_scheduler_files
+            .iter()
+            .map(|f| unsafe { SpscConsumer::<WorkerToSchdulerMessage>::join(f) })
+            .collect::<Result<Vec<_>, _>>()?;
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
     println!("scheduler started");
+    let mut next_stats = Instant::now() + Duration::from_secs(1);
+    let mut round_robin_worker = 0usize;
+    let mut packets_seen_per_sec: u64 = 0;
+    let mut packets_sent_per_sec: u64 = 0;
+    let mut batches_sent_per_sec: u64 = 0;
+    let mut batches_received_back_per_sec: u64 = 0;
+
     while !shutdown_requested.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(200));
+        allocator.clean_remote_free_lists();
+
+        if let Some(batch_iter) = sigverify_scheduler_queue.try_read_batch(INPUT_BATCH_SIZE) {
+            let input_batch: Vec<SigverifySchedulerMessage> = batch_iter.collect();
+            if !input_batch.is_empty() {
+                packets_seen_per_sec += input_batch.len() as u64;
+
+                let alloc_size = input_batch.len() * size_of::<TransactionItem>();
+                let alloc_ptr = loop {
+                    if let Some(ptr) = allocator.allocate(alloc_size as u32) {
+                        break Some(ptr);
+                    }
+                    allocator.clean_remote_free_lists();
+                    if shutdown_requested.load(Ordering::Relaxed) {
+                        break None;
+                    }
+                    std::hint::spin_loop();
+                };
+
+                let Some(alloc_ptr) = alloc_ptr else {
+                    break;
+                };
+
+                let tx_items = alloc_ptr.cast::<TransactionItem>().as_ptr();
+                for (i, packet) in input_batch.iter().enumerate() {
+                    unsafe {
+                        tx_items.add(i).write(TransactionItem {
+                            transaction_offset: packet.packet_offset,
+                            transaction_length: packet.packet_length,
+                        });
+                    }
+                }
+
+                let batch_offset = unsafe { allocator.offset(alloc_ptr) };
+                let worker_index = round_robin_worker % args.num_workers;
+                round_robin_worker = (round_robin_worker + 1) % args.num_workers;
+
+                let mut message = SchedulerToWorkerMessage {
+                    flags: 0,
+                    num_transactions: input_batch.len() as u8,
+                    transaction_batch_offset: batch_offset as u64,
+                };
+
+                loop {
+                    let producer = &mut scheduler_to_worker_queues[worker_index];
+                    producer.sync();
+                    match producer.try_write(message) {
+                        Ok(()) => {
+                            producer.commit();
+                            packets_sent_per_sec += input_batch.len() as u64;
+                            batches_sent_per_sec += 1;
+                            break;
+                        }
+                        Err(returned) => {
+                            message = returned;
+                            if shutdown_requested.load(Ordering::Relaxed) {
+                                unsafe { allocator.free_offset(batch_offset) };
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+        }
+
+        for consumer in &mut worker_to_scheduler_queues {
+            consumer.sync();
+            let mut consumed_any = false;
+            while let Some(response_ref) = consumer.try_read() {
+                let response = *response_ref;
+                consumed_any = true;
+                batches_received_back_per_sec += 1;
+
+                // Free original packet allocations referenced by this batch.
+                let batch_ptr = unsafe { allocator.ptr_from_offset(response.transaction_batch_offset as usize) };
+                let tx_items_ptr = batch_ptr.cast::<TransactionItem>().as_ptr();
+                for i in 0..response.num_transactions as usize {
+                    let item = unsafe { *tx_items_ptr.add(i) };
+                    unsafe { allocator.free_offset(item.transaction_offset as usize) };
+                }
+
+                // Free the batch allocation itself.
+                unsafe { allocator.free_offset(response.transaction_batch_offset as usize) };
+            }
+            if consumed_any {
+                consumer.finalize();
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_stats {
+            println!(
+                "scheduler stats/sec: packets_seen={}, packets_sent={}, batches_sent={}, batches_received_back={}, outstanding_allocation_bytes={}",
+                packets_seen_per_sec,
+                packets_sent_per_sec,
+                batches_sent_per_sec,
+                batches_received_back_per_sec,
+                allocator.outstanding_allocation_bytes()
+            );
+            packets_seen_per_sec = 0;
+            packets_sent_per_sec = 0;
+            batches_sent_per_sec = 0;
+            batches_received_back_per_sec = 0;
+            next_stats = now + Duration::from_secs(1);
+        }
+
+        std::hint::spin_loop();
     }
     println!("scheduler shutting down");
 

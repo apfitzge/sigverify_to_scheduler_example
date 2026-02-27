@@ -112,24 +112,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("sigverify started");
     let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
     let mut pending_write = Vec::with_capacity(BATCH_SIZE);
-    let mut passed_txs: u64 = 0;
-    let mut rejected_txs: u64 = 0;
+    let mut passed_txs_per_sec: u64 = 0;
+    let mut rejected_txs_per_sec: u64 = 0;
     let mut next_stats_print = Instant::now() + Duration::from_secs(1);
     let mut did_work = false;
     while !shutdown_requested.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_stats_print {
             println!(
-                "sigverify stats: passed_txs={}, rejected_txs={}",
-                passed_txs, rejected_txs
+                "sigverify stats/sec: passed_txs={}, rejected_txs={}",
+                passed_txs_per_sec, rejected_txs_per_sec
             );
+            passed_txs_per_sec = 0;
+            rejected_txs_per_sec = 0;
             next_stats_print = now + Duration::from_secs(1);
         }
 
         // First, flush any pending scheduler writes from previous iteration.
         if !pending_write.is_empty() {
             if scheduler_queue.try_write_slice(&pending_write) {
-                passed_txs += pending_write.len() as u64;
+                passed_txs_per_sec += pending_write.len() as u64;
                 pending_write.clear();
                 did_work = true;
             } else if !shutdown_requested.load(Ordering::Relaxed) {
@@ -146,7 +148,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                 if first_byte > 200 {
                     unsafe { allocator.free_offset(message.packet_offset as usize) };
-                    rejected_txs += 1;
+                    rejected_txs_per_sec += 1;
                     continue;
                 }
 
@@ -161,7 +163,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if !outgoing_batch.is_empty() {
             if scheduler_queue.try_write_slice(&outgoing_batch) {
-                passed_txs += outgoing_batch.len() as u64;
+                passed_txs_per_sec += outgoing_batch.len() as u64;
                 did_work = true;
             } else {
                 pending_write.clear();

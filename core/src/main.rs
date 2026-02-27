@@ -4,7 +4,9 @@ use rts_alloc::Allocator;
 use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
 use serde::Deserialize;
 use shaq::mpmc::{Producer as MpmcProducer, minimum_file_size as mpmc_minimum_file_size};
-use shaq::spsc::{Producer as SpscProducer, minimum_file_size as spsc_minimum_file_size};
+use shaq::spsc::{
+    Consumer as SpscConsumer, Producer as SpscProducer, minimum_file_size as spsc_minimum_file_size,
+};
 use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
 use std::ffi::{CString, c_char};
@@ -617,14 +619,60 @@ fn spawn_internal_workers(
         let shutdown = Arc::clone(&shutdown_requested);
 
         let handle = std::thread::spawn(move || {
+            let scheduler_to_worker_file = File::from(scheduler_to_worker_fd);
+            let worker_to_scheduler_file = File::from(worker_to_scheduler_fd);
+            let mut scheduler_to_worker =
+                unsafe { SpscConsumer::<SchedulerToWorkerMessage>::join(&scheduler_to_worker_file) }
+                    .expect("internal worker failed to join scheduler_to_worker queue");
+            let mut worker_to_scheduler =
+                unsafe { SpscProducer::<WorkerToSchdulerMessage>::join(&worker_to_scheduler_file) }
+                    .expect("internal worker failed to join worker_to_scheduler queue");
+
             println!(
                 "internal worker started: index={}, scheduler_to_worker_fd={}, worker_to_scheduler_fd={}",
                 worker_index,
-                scheduler_to_worker_fd.as_raw_fd(),
-                worker_to_scheduler_fd.as_raw_fd()
+                scheduler_to_worker_file.as_raw_fd(),
+                worker_to_scheduler_file.as_raw_fd()
             );
             while !shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
+                scheduler_to_worker.sync();
+                let mut consumed_any = false;
+                let mut produced_any = false;
+                while let Some(message_ref) = scheduler_to_worker.try_read() {
+                    let message = *message_ref;
+                    consumed_any = true;
+
+                    let mut response = WorkerToSchdulerMessage {
+                        num_transactions: message.num_transactions,
+                        transaction_batch_offset: message.transaction_batch_offset,
+                        responses_offset: 0,
+                    };
+
+                    loop {
+                        worker_to_scheduler.sync();
+                        match worker_to_scheduler.try_write(response) {
+                            Ok(()) => {
+                                produced_any = true;
+                                break;
+                            }
+                            Err(returned) => {
+                                response = returned;
+                                if shutdown.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }
+                }
+                if produced_any {
+                    worker_to_scheduler.commit();
+                }
+                if consumed_any {
+                    scheduler_to_worker.finalize();
+                } else {
+                    std::hint::spin_loop();
+                }
             }
             println!("internal worker shutting down: index={}", worker_index);
         });
@@ -683,8 +731,9 @@ fn dispatch_initial_fds(
                     }
                     "scheduler" => {
                         let mut fds = Vec::with_capacity(
-                            1 + scheduler_to_worker_queue_fds.len() + worker_to_scheduler_queue_fds.len(),
+                            2 + scheduler_to_worker_queue_fds.len() + worker_to_scheduler_queue_fds.len(),
                         );
+                        fds.push(allocator_fd);
                         fds.push(sigverify_scheduler_queue_fd);
                         fds.extend_from_slice(scheduler_to_worker_queue_fds);
                         fds.extend_from_slice(worker_to_scheduler_queue_fds);
@@ -734,7 +783,6 @@ fn monitor_processes(
     let mut force_kill_sent = false;
     let mut shutdown_deadline = Instant::now();
     let mut last_statuses: Vec<Option<ProcessStatus>> = vec![None; processes.len()];
-    let mut next_periodic_status_print = Instant::now();
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
 
     let result = (|| -> Result<(), Box<dyn Error>> {
@@ -780,15 +828,9 @@ fn monitor_processes(
                 refresh_process_exit(process)?;
             }
 
-            let now = Instant::now();
-            let should_print_periodic = !shutdown_started && now >= next_periodic_status_print;
-            if should_print_periodic {
-                next_periodic_status_print = now + Duration::from_secs(1);
-            }
-
             for (index, process) in processes.iter().enumerate() {
                 let status_changed = !matches!(last_statuses[index], Some(prev) if prev == process.status);
-                if status_changed || should_print_periodic {
+                if status_changed {
                     println!(
                         "process status: name={}, pid={}, status={}",
                         process.name,

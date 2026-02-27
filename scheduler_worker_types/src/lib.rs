@@ -1,5 +1,7 @@
 //! Shared types for scheduler <-> worker communication.
 
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SchedulerToWorkerMessage {
     /// Flags for handling execution differently
     pub flags: u16,
@@ -9,6 +11,8 @@ pub struct SchedulerToWorkerMessage {
     pub transaction_batch_offset: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TransactionItem {
     /// Transaction offset in allocator
     pub transaction_offset: u64,
@@ -16,6 +20,8 @@ pub struct TransactionItem {
     pub transaction_length: u16,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct WorkerToSchdulerMessage {
     /// Number of transactions in the batch
     pub num_transactions: u8,
@@ -25,4 +31,6 @@ pub struct WorkerToSchdulerMessage {
     pub responses_offset: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TransactionResponse {}
