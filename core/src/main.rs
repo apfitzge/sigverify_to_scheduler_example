@@ -44,6 +44,8 @@ struct Config {
 #[derive(Debug, Deserialize)]
 struct IngressConfig {
     binary: String,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
     output_queue_size: usize,
 }
 
@@ -51,6 +53,8 @@ struct IngressConfig {
 struct SigverifyConfig {
     #[serde(rename = "binary")]
     _binary: String,
+    #[serde(default, rename = "config_path")]
+    _config_path: Option<PathBuf>,
     output_queue_size: usize,
 }
 
@@ -58,6 +62,8 @@ struct SigverifyConfig {
 struct SchedulerConfig {
     #[serde(rename = "binary")]
     _binary: String,
+    #[serde(default, rename = "config_path")]
+    _config_path: Option<PathBuf>,
     num_workers: usize,
     output_queue_size: usize,
     response_queue_size: usize,
@@ -700,14 +706,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    let mut processes = vec![posix_spawn_process(
-        "ingress",
-        &config.ingress.binary,
-        &[
-            "--uds-path".to_string(),
-            config.uds_path.to_string_lossy().into_owned(),
-        ],
-    )?];
+    let mut ingress_args = vec![
+        "--uds-path".to_string(),
+        config.uds_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(config_path) = &config.ingress.config_path {
+        ingress_args.push("--config".to_string());
+        ingress_args.push(config_path.to_string_lossy().into_owned());
+    }
+
+    let mut processes = vec![posix_spawn_process("ingress", &config.ingress.binary, &ingress_args)?];
 
     dispatch_initial_fds(
         &uds_listener.listener,
