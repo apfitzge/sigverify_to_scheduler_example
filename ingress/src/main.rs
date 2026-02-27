@@ -12,6 +12,9 @@ use std::time::Duration;
 struct Args {
     #[arg(long)]
     uds_path: PathBuf,
+
+    #[arg(long)]
+    _config: Option<PathBuf>,
 }
 
 fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {

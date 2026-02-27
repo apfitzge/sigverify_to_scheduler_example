@@ -46,6 +46,8 @@ struct IngressConfig {
     binary: String,
     #[serde(default)]
     config_path: Option<PathBuf>,
+    #[serde(default = "default_capture_stdio")]
+    capture_stdio: bool,
     output_queue_size: usize,
 }
 
@@ -55,6 +57,8 @@ struct SigverifyConfig {
     _binary: String,
     #[serde(default, rename = "config_path")]
     _config_path: Option<PathBuf>,
+    #[serde(default = "default_capture_stdio", rename = "capture_stdio")]
+    _capture_stdio: bool,
     output_queue_size: usize,
 }
 
@@ -64,6 +68,8 @@ struct SchedulerConfig {
     _binary: String,
     #[serde(default, rename = "config_path")]
     _config_path: Option<PathBuf>,
+    #[serde(default = "default_capture_stdio", rename = "capture_stdio")]
+    _capture_stdio: bool,
     num_workers: usize,
     output_queue_size: usize,
     response_queue_size: usize,
@@ -342,10 +348,15 @@ fn resolve_binary_path(binary: &str) -> Result<PathBuf, Box<dyn Error>> {
     Err(format!("binary not found in PATH: {binary}").into())
 }
 
+fn default_capture_stdio() -> bool {
+    true
+}
+
 fn posix_spawn_process(
     name: &'static str,
     binary: &str,
     args: &[String],
+    capture_stdio: bool,
 ) -> Result<TrackedProcess, Box<dyn Error>> {
     let exec_path = resolve_binary_path(binary)?;
     let exec_path_c = CString::new(exec_path.as_os_str().as_bytes())?;
@@ -362,17 +373,54 @@ fn posix_spawn_process(
         .collect();
     argv.push(ptr::null_mut());
 
+    let mut file_actions: libc::posix_spawn_file_actions_t = unsafe { std::mem::zeroed() };
+    let mut file_actions_ptr: *const libc::posix_spawn_file_actions_t = ptr::null();
+    let mut file_actions_initialized = false;
+    let mut rc: i32;
+    if !capture_stdio {
+        let devnull = CString::new("/dev/null")?;
+        rc = unsafe { libc::posix_spawn_file_actions_init(&mut file_actions) };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).into());
+        }
+        file_actions_initialized = true;
+        file_actions_ptr = &file_actions;
+
+        for (fd, flags) in [
+            (libc::STDIN_FILENO, libc::O_RDONLY),
+            (libc::STDOUT_FILENO, libc::O_WRONLY),
+            (libc::STDERR_FILENO, libc::O_WRONLY),
+        ] {
+            rc = unsafe {
+                libc::posix_spawn_file_actions_addopen(
+                    &mut file_actions,
+                    fd,
+                    devnull.as_ptr(),
+                    flags,
+                    0,
+                )
+            };
+            if rc != 0 {
+                unsafe { libc::posix_spawn_file_actions_destroy(&mut file_actions) };
+                return Err(std::io::Error::from_raw_os_error(rc).into());
+            }
+        }
+    }
+
     let mut pid: libc::pid_t = 0;
-    let rc = unsafe {
+    rc = unsafe {
         libc::posix_spawn(
             &mut pid,
             exec_path_c.as_ptr(),
-            ptr::null(),
+            file_actions_ptr,
             ptr::null(),
             argv.as_mut_ptr(),
             environ,
         )
     };
+    if file_actions_initialized {
+        unsafe { libc::posix_spawn_file_actions_destroy(&mut file_actions) };
+    }
     if rc != 0 {
         return Err(std::io::Error::from_raw_os_error(rc).into());
     }
@@ -715,7 +763,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         ingress_args.push(config_path.to_string_lossy().into_owned());
     }
 
-    let mut processes = vec![posix_spawn_process("ingress", &config.ingress.binary, &ingress_args)?];
+    let mut processes = vec![posix_spawn_process(
+        "ingress",
+        &config.ingress.binary,
+        &ingress_args,
+        config.ingress.capture_stdio,
+    )?];
 
     dispatch_initial_fds(
         &uds_listener.listener,

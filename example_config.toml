@@ -6,15 +6,23 @@ allocator_size = 67108864
 [ingress]
 # Binary path or name (resolved via PATH if not an absolute/relative path).
 binary = "./target/debug/ingress"
+# Optional; defaults to true. Set false to redirect child stdio to /dev/null.
+capture_stdio = true
 # Queue size in elements (rounded up to next power-of-two).
 output_queue_size = 1048576
+# Optional per-process config path passed as: --config <path>
+config_path = "./example_ingress_config.toml"
 
 [sigverify]
 binary = "sigverify"
+capture_stdio = true
+# config_path = "./example_sigverify_config.toml"
 output_queue_size = 1048576
 
 [scheduler]
 binary = "scheduler"
+capture_stdio = true
+# config_path = "./example_scheduler_config.toml"
 # Number of scheduler<->worker queue pairs.
 num_workers = 4
 # scheduler -> worker queue size in elements.
