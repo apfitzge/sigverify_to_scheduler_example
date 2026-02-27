@@ -21,21 +21,21 @@ struct Args {
     uds_path: PathBuf,
 
     #[arg(long)]
-    num_workers: usize,
-
-    #[arg(long)]
-    _config: Option<PathBuf>,
+    config: Option<PathBuf>,
 }
 
-fn recv_fds(stream_fd: RawFd, expected_fds: usize) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
-    let mut payload = [0u8; 1];
+fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error>> {
+    const MAX_HANDFOFF_FDS: usize = 4096;
+    const SCHEDULER_PAYLOAD_LEN: usize = 12;
+    let mut payload = [0u8; SCHEDULER_PAYLOAD_LEN];
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
         iov_len: payload.len(),
     };
 
-    let control_len =
-        unsafe { libc::CMSG_SPACE((expected_fds * std::mem::size_of::<RawFd>()) as u32) as usize };
+    let control_len = unsafe {
+        libc::CMSG_SPACE((MAX_HANDFOFF_FDS * std::mem::size_of::<RawFd>()) as u32) as usize
+    };
     let mut control = vec![0u8; control_len];
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -50,6 +50,20 @@ fn recv_fds(stream_fd: RawFd, expected_fds: usize) -> Result<Vec<OwnedFd>, Box<d
     }
     if received == 0 {
         return Err("UDS closed before fd transfer".into());
+    }
+    if (received as usize) < SCHEDULER_PAYLOAD_LEN {
+        return Err(format!(
+            "scheduler handoff payload too short: expected {SCHEDULER_PAYLOAD_LEN} bytes, got {received}"
+        )
+        .into());
+    }
+    if &payload[..4] != b"SCHD" {
+        return Err("invalid scheduler handoff payload magic".into());
+    }
+    let num_workers = u64::from_le_bytes(payload[4..12].try_into().expect("slice len checked"));
+    let num_workers = usize::try_from(num_workers).map_err(|_| "num_workers does not fit usize")?;
+    if num_workers == 0 {
+        return Err("num_workers in handoff payload must be greater than zero".into());
     }
 
     let mut fds = Vec::new();
@@ -70,11 +84,16 @@ fn recv_fds(stream_fd: RawFd, expected_fds: usize) -> Result<Vec<OwnedFd>, Box<d
         }
     }
 
+    let expected_fds = 2 + num_workers + num_workers;
     if fds.len() < expected_fds {
-        return Err(format!("expected at least {expected_fds} fds, got {}", fds.len()).into());
+        return Err(format!(
+            "expected at least {expected_fds} fds for num_workers={num_workers}, got {}",
+            fds.len()
+        )
+        .into());
     }
     fds.truncate(expected_fds);
-    Ok(fds)
+    Ok((num_workers, fds))
 }
 
 fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
@@ -97,19 +116,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     const INPUT_BATCH_SIZE: usize = 16;
 
     let args = Args::parse();
-
-    if args.num_workers == 0 {
-        return Err("num-workers must be greater than zero".into());
-    }
+    let _ = args.config.as_ref();
 
     let stream = connect_uds(&args.uds_path)?;
-    let expected_fds = 2 + args.num_workers + args.num_workers;
-    let mut fds = recv_fds(stream.as_raw_fd(), expected_fds)?;
+    let (num_workers, mut fds) = recv_handoff(stream.as_raw_fd())?;
 
     let allocator_file = File::from(fds.remove(0));
     let sigverify_scheduler_queue_file = File::from(fds.remove(0));
     let scheduler_to_worker_files: Vec<File> = fds
-        .drain(0..args.num_workers)
+        .drain(0..num_workers)
         .map(File::from)
         .collect();
     let worker_to_scheduler_files: Vec<File> = fds.into_iter().map(File::from).collect();
@@ -173,8 +188,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
 
                 let batch_offset = unsafe { allocator.offset(alloc_ptr) };
-                let worker_index = round_robin_worker % args.num_workers;
-                round_robin_worker = (round_robin_worker + 1) % args.num_workers;
+                let worker_index = round_robin_worker % num_workers;
+                round_robin_worker = (round_robin_worker + 1) % num_workers;
 
                 let mut message = SchedulerToWorkerMessage {
                     flags: 0,

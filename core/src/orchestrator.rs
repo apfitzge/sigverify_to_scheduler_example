@@ -196,6 +196,7 @@ fn run_generation(
             resources.sigverify_scheduler_queue_region.file.as_raw_fd(),
             &scheduler_to_worker_queue_fds,
             &worker_to_scheduler_queue_fds,
+            config.workers.num_workers,
         )?;
         if let Some(change) = generation_change.as_ref() {
             println!(
@@ -259,22 +260,14 @@ fn build_process_args(config: &Config, binary_selection: &BinarySelection) -> Pr
     );
 
     ProcessArgs {
-        ingress: build_args(&config.uds_path, ingress_launch.config_path.as_ref(), None),
-        sigverify: build_args(&config.uds_path, sigverify_launch.config_path.as_ref(), None),
-        scheduler: build_args(
-            &config.uds_path,
-            scheduler_launch.config_path.as_ref(),
-            Some(config.workers.num_workers),
-        ),
+        ingress: build_args(&config.uds_path, ingress_launch.config_path.as_ref()),
+        sigverify: build_args(&config.uds_path, sigverify_launch.config_path.as_ref()),
+        scheduler: build_args(&config.uds_path, scheduler_launch.config_path.as_ref()),
     }
 }
 
-fn build_args(uds_path: &Path, config_path: Option<&PathBuf>, num_workers: Option<usize>) -> Vec<String> {
+fn build_args(uds_path: &Path, config_path: Option<&PathBuf>) -> Vec<String> {
     let mut args = vec!["--uds-path".to_string(), uds_path.to_string_lossy().into_owned()];
-    if let Some(num_workers) = num_workers {
-        args.push("--num-workers".to_string());
-        args.push(num_workers.to_string());
-    }
     if let Some(config_path) = config_path {
         args.push("--config".to_string());
         args.push(config_path.to_string_lossy().into_owned());

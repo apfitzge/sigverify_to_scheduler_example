@@ -46,6 +46,7 @@ pub fn dispatch_initial_fds(
     sigverify_scheduler_queue_fd: RawFd,
     scheduler_to_worker_queue_fds: &[RawFd],
     worker_to_scheduler_queue_fds: &[RawFd],
+    num_workers: usize,
 ) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let timeout = Duration::from_secs(10);
@@ -73,12 +74,13 @@ pub fn dispatch_initial_fds(
 
                 match process.name {
                     "ingress" => {
-                        send_fds(stream.as_raw_fd(), &[allocator_fd, ingress_queue_fd])?;
+                        send_fds(stream.as_raw_fd(), &[allocator_fd, ingress_queue_fd], &[1])?;
                     }
                     "sigverify" => {
                         send_fds(
                             stream.as_raw_fd(),
                             &[allocator_fd, ingress_queue_fd, sigverify_scheduler_queue_fd],
+                            &[1],
                         )?;
                     }
                     "scheduler" => {
@@ -90,7 +92,8 @@ pub fn dispatch_initial_fds(
                         fds.push(sigverify_scheduler_queue_fd);
                         fds.extend_from_slice(scheduler_to_worker_queue_fds);
                         fds.extend_from_slice(worker_to_scheduler_queue_fds);
-                        send_fds(stream.as_raw_fd(), &fds)?;
+                        let payload = scheduler_handoff_payload(num_workers);
+                        send_fds(stream.as_raw_fd(), &fds, &payload)?;
                     }
                     _ => continue,
                 }
@@ -125,12 +128,22 @@ fn peer_pid(stream_fd: RawFd) -> Result<libc::pid_t, Box<dyn Error>> {
     Ok(cred.pid)
 }
 
-fn send_fds(stream_fd: RawFd, fds: &[RawFd]) -> Result<(), Box<dyn Error>> {
+fn scheduler_handoff_payload(num_workers: usize) -> [u8; 12] {
+    let mut payload = [0u8; 12];
+    payload[..4].copy_from_slice(b"SCHD");
+    payload[4..12].copy_from_slice(&(num_workers as u64).to_le_bytes());
+    payload
+}
+
+fn send_fds(stream_fd: RawFd, fds: &[RawFd], payload: &[u8]) -> Result<(), Box<dyn Error>> {
     if fds.is_empty() {
         return Err("cannot send empty fd list".into());
     }
+    if payload.is_empty() {
+        return Err("cannot send empty payload".into());
+    }
 
-    let mut payload: [u8; 1] = [1];
+    let mut payload = payload.to_vec();
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
         iov_len: payload.len(),
