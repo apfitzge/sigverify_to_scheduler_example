@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "core",
+    "scheduler",
+    "sigverify",
+    "ingress",
+]
+resolver = "2"
