@@ -1,31 +1,29 @@
-uds_path = "/tmp/sigverify_orchestrator.sock"
+uds_path = "/tmp/orchestrator.sock"
 
-# Global allocator shared-memory size in bytes.
 allocator_size = 32212254720
 
 [ingress]
-# Binary path or name (resolved via PATH if not an absolute/relative path).
-binary = "./target/release/ingress"
-# Optional; defaults to true. Set false to redirect child stdio to /dev/null.
 capture_stdio = true
-# Queue size in elements (rounded up to next power-of-two).
 output_queue_size = 1048576
-# Optional per-process config path passed as: --config <path>
+
+[ingress.primary]
+binary = "./target/release/ingress"
 config_path = "./example_ingress_config.toml"
 
 [sigverify]
-binary = "./target/release/sigverify"
 capture_stdio = true
-config_path = "./example_sigverify_config.toml"
 output_queue_size = 1048576
 
+[sigverify.primary]
+binary = "./target/release/sigverify"
+config_path = "./example_sigverify_config.toml"
+
 [scheduler]
-binary = "./target/release/scheduler"
 capture_stdio = true
-config_path = "./example_scheduler_config.toml"
-# Number of scheduler<->worker queue pairs.
 num_workers = 4
-# scheduler -> worker queue size in elements.
 output_queue_size = 4096
-# worker -> scheduler queue size in elements.
 response_queue_size = 4096
+
+[scheduler.primary]
+binary = "./target/release/scheduler"
+config_path = "./example_scheduler_config.toml"

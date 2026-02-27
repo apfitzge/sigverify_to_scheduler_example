@@ -27,11 +27,9 @@ struct Config {
 
 #[derive(Debug, Deserialize)]
 struct IngressConfig {
-    binary: String,
+    primary: ProcessLaunchConfig,
     #[serde(default)]
-    fallback_binary: Option<String>,
-    #[serde(default)]
-    config_path: Option<PathBuf>,
+    fallback: Option<ProcessLaunchConfig>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
     output_queue_size: usize,
@@ -39,11 +37,9 @@ struct IngressConfig {
 
 #[derive(Debug, Deserialize)]
 struct SigverifyConfig {
-    binary: String,
+    primary: ProcessLaunchConfig,
     #[serde(default)]
-    fallback_binary: Option<String>,
-    #[serde(default)]
-    config_path: Option<PathBuf>,
+    fallback: Option<ProcessLaunchConfig>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
     output_queue_size: usize,
@@ -51,16 +47,21 @@ struct SigverifyConfig {
 
 #[derive(Debug, Deserialize)]
 struct SchedulerConfig {
-    binary: String,
+    primary: ProcessLaunchConfig,
     #[serde(default)]
-    fallback_binary: Option<String>,
-    #[serde(default)]
-    config_path: Option<PathBuf>,
+    fallback: Option<ProcessLaunchConfig>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
     num_workers: usize,
     output_queue_size: usize,
     response_queue_size: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProcessLaunchConfig {
+    binary: String,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
 }
 
 struct InternalWorker {
@@ -125,7 +126,7 @@ fn run_generation(
     let resources = create_generation_resources(config)?;
     log_region_sizes(config, &resources);
 
-    let process_args = build_process_args(config);
+    let process_args = build_process_args(config, binary_selection);
     let scheduler_to_worker_queue_fds = resources.scheduler_to_worker_queues.fds();
     let worker_to_scheduler_queue_fds = resources.worker_to_scheduler_queues.fds();
 
@@ -209,21 +210,29 @@ fn log_region_sizes(config: &Config, resources: &GenerationResources) {
     );
 }
 
-fn build_process_args(config: &Config) -> ProcessArgs {
+fn build_process_args(config: &Config, binary_selection: &BinarySelection) -> ProcessArgs {
+    let ingress_launch = selected_launch_config(
+        &config.ingress.primary,
+        config.ingress.fallback.as_ref(),
+        binary_selection.ingress_use_fallback,
+    );
+    let sigverify_launch = selected_launch_config(
+        &config.sigverify.primary,
+        config.sigverify.fallback.as_ref(),
+        binary_selection.sigverify_use_fallback,
+    );
+    let scheduler_launch = selected_launch_config(
+        &config.scheduler.primary,
+        config.scheduler.fallback.as_ref(),
+        binary_selection.scheduler_use_fallback,
+    );
+
     ProcessArgs {
-        ingress: build_args(
-            &config.uds_path,
-            config.ingress.config_path.as_ref(),
-            None,
-        ),
-        sigverify: build_args(
-            &config.uds_path,
-            config.sigverify.config_path.as_ref(),
-            None,
-        ),
+        ingress: build_args(&config.uds_path, ingress_launch.config_path.as_ref(), None),
+        sigverify: build_args(&config.uds_path, sigverify_launch.config_path.as_ref(), None),
         scheduler: build_args(
             &config.uds_path,
-            config.scheduler.config_path.as_ref(),
+            scheduler_launch.config_path.as_ref(),
             Some(config.scheduler.num_workers),
         ),
     }
@@ -247,34 +256,38 @@ fn spawn_processes(
     binary_selection: &BinarySelection,
     process_args: &ProcessArgs,
 ) -> Result<Vec<crate::process::TrackedProcess>, Box<dyn Error>> {
+    let ingress_launch = selected_launch_config(
+        &config.ingress.primary,
+        config.ingress.fallback.as_ref(),
+        binary_selection.ingress_use_fallback,
+    );
+    let sigverify_launch = selected_launch_config(
+        &config.sigverify.primary,
+        config.sigverify.fallback.as_ref(),
+        binary_selection.sigverify_use_fallback,
+    );
+    let scheduler_launch = selected_launch_config(
+        &config.scheduler.primary,
+        config.scheduler.fallback.as_ref(),
+        binary_selection.scheduler_use_fallback,
+    );
+
     Ok(vec![
         posix_spawn_process(
             "ingress",
-            selected_binary(
-                &config.ingress.binary,
-                config.ingress.fallback_binary.as_deref(),
-                binary_selection.ingress_use_fallback,
-            ),
+            &ingress_launch.binary,
             &process_args.ingress,
             config.ingress.capture_stdio,
         )?,
         posix_spawn_process(
             "sigverify",
-            selected_binary(
-                &config.sigverify.binary,
-                config.sigverify.fallback_binary.as_deref(),
-                binary_selection.sigverify_use_fallback,
-            ),
+            &sigverify_launch.binary,
             &process_args.sigverify,
             config.sigverify.capture_stdio,
         )?,
         posix_spawn_process(
             "scheduler",
-            selected_binary(
-                &config.scheduler.binary,
-                config.scheduler.fallback_binary.as_deref(),
-                binary_selection.scheduler_use_fallback,
-            ),
+            &scheduler_launch.binary,
             &process_args.scheduler,
             config.scheduler.capture_stdio,
         )?,
@@ -329,11 +342,11 @@ fn update_binary_selection_from_outcome(
     }
 }
 
-fn selected_binary<'a>(
-    primary: &'a str,
-    fallback: Option<&'a str>,
+fn selected_launch_config<'a>(
+    primary: &'a ProcessLaunchConfig,
+    fallback: Option<&'a ProcessLaunchConfig>,
     use_fallback: bool,
-) -> &'a str {
+) -> &'a ProcessLaunchConfig {
     if use_fallback {
         fallback.unwrap_or(primary)
     } else {
