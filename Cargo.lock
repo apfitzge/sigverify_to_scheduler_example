@@ -107,6 +107,7 @@ dependencies = [
  "libc",
  "rts-alloc",
  "shaq",
+ "sigverify_scheduler_types",
 ]
 
 [[package]]
