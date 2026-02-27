@@ -9,8 +9,10 @@ use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
 use std::ffi::{c_char, CString};
 use std::fs::File;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,13 +27,13 @@ unsafe extern "C" {
 #[command(name = "core")]
 #[command(about = "Core orchestrator process")]
 struct Args {
-    /// Path to orchestrator TOML config.
     #[arg(long)]
     config: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 struct Config {
+    uds_path: PathBuf,
     allocator_size: usize,
     ingress: IngressConfig,
     sigverify: SigverifyConfig,
@@ -62,12 +64,12 @@ struct SchedulerConfig {
 }
 
 struct AllocatorRegion {
-    _file: File,
+    file: File,
     _allocator: Allocator,
 }
 
 struct IngressSigverifyQueueRegion {
-    _file: File,
+    file: File,
     _producer: MpmcProducer<IngressSigverifyMessage>,
     capacity_elements: usize,
     file_size_bytes: usize,
@@ -97,6 +99,7 @@ struct TrackedProcess {
     pid: libc::pid_t,
     pidfd: RawFd,
     status: ProcessStatus,
+    fds_sent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,11 +108,40 @@ enum ProcessStatus {
     Exited(i32),
 }
 
+struct UdsListenerGuard {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
 impl Drop for TrackedProcess {
     fn drop(&mut self) {
         unsafe {
             libc::close(self.pidfd);
         }
+    }
+}
+
+impl Drop for UdsListenerGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl UdsListenerGuard {
+    fn bind(path: &Path) -> Result<Self, Box<dyn Error>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+
+        let listener = UnixListener::bind(path)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            path: path.to_path_buf(),
+        })
     }
 }
 
@@ -130,7 +162,7 @@ impl AllocatorRegion {
         };
 
         Ok(Self {
-            _file: file,
+            file,
             _allocator: allocator,
         })
     }
@@ -149,7 +181,7 @@ impl IngressSigverifyQueueRegion {
             unsafe { MpmcProducer::<IngressSigverifyMessage>::create(&file, file_size_bytes)? };
 
         Ok(Self {
-            _file: file,
+            file,
             _producer: producer,
             capacity_elements,
             file_size_bytes,
@@ -304,15 +336,31 @@ fn resolve_binary_path(binary: &str) -> Result<PathBuf, Box<dyn Error>> {
     Err(format!("binary not found in PATH: {binary}").into())
 }
 
-fn posix_spawn_process(name: &'static str, binary: &str) -> Result<TrackedProcess, Box<dyn Error>> {
-    let binary_path = resolve_binary_path(binary)?;
-    let c_path = CString::new(binary_path.to_string_lossy().as_bytes())?;
+fn posix_spawn_process(
+    name: &'static str,
+    binary: &str,
+    args: &[String],
+) -> Result<TrackedProcess, Box<dyn Error>> {
+    let exec_path = resolve_binary_path(binary)?;
+    let exec_path_c = CString::new(exec_path.as_os_str().as_bytes())?;
+
+    let mut argv_storage = Vec::with_capacity(args.len() + 1);
+    argv_storage.push(CString::new(binary.as_bytes())?);
+    for arg in args {
+        argv_storage.push(CString::new(arg.as_bytes())?);
+    }
+
+    let mut argv: Vec<*mut c_char> = argv_storage
+        .iter()
+        .map(|arg| arg.as_ptr() as *mut c_char)
+        .collect();
+    argv.push(ptr::null_mut());
+
     let mut pid: libc::pid_t = 0;
-    let mut argv: [*mut c_char; 2] = [c_path.as_ptr() as *mut c_char, ptr::null_mut()];
     let rc = unsafe {
         libc::posix_spawn(
             &mut pid,
-            c_path.as_ptr(),
+            exec_path_c.as_ptr(),
             ptr::null(),
             ptr::null(),
             argv.as_mut_ptr(),
@@ -330,6 +378,7 @@ fn posix_spawn_process(name: &'static str, binary: &str) -> Result<TrackedProces
         pid,
         pidfd,
         status: ProcessStatus::Running,
+        fds_sent: false,
     })
 }
 
@@ -397,6 +446,118 @@ fn all_processes_exited(processes: &[TrackedProcess]) -> bool {
         .all(|p| matches!(p.status, ProcessStatus::Exited(_)))
 }
 
+fn peer_pid(stream_fd: RawFd) -> Result<libc::pid_t, Box<dyn Error>> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream_fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(cred.pid)
+}
+
+fn send_fds(stream_fd: RawFd, fds: &[RawFd]) -> Result<(), Box<dyn Error>> {
+    if fds.is_empty() {
+        return Err("cannot send empty fd list".into());
+    }
+
+    let mut payload: [u8; 1] = [1];
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
+    };
+
+    let fds_bytes_len = std::mem::size_of_val(fds);
+    let control_len = unsafe { libc::CMSG_SPACE(fds_bytes_len as u32) as usize };
+    let mut control = vec![0u8; control_len];
+
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = (&mut iov as *mut libc::iovec).cast();
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = control.len();
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err("failed to create SCM_RIGHTS control header".into());
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes_len as u32) as usize;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            fds_bytes_len,
+        );
+        msg.msg_controllen = (*cmsg).cmsg_len;
+    }
+
+    let sent = unsafe { libc::sendmsg(stream_fd, &msg, 0) };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if sent == 0 {
+        return Err("sendmsg sent 0 bytes".into());
+    }
+    Ok(())
+}
+
+fn dispatch_initial_fds(
+    listener: &UnixListener,
+    processes: &mut [TrackedProcess],
+    allocator_fd: RawFd,
+    ingress_queue_fd: RawFd,
+) -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    let timeout = Duration::from_secs(10);
+
+    loop {
+        for process in processes.iter_mut() {
+            refresh_process_exit(process)?;
+            if !process.fds_sent && matches!(process.status, ProcessStatus::Exited(_)) {
+                return Err(format!("process {} exited before fd handoff", process.name).into());
+            }
+        }
+
+        let pending = processes.iter().any(|p| p.name == "ingress" && !p.fds_sent);
+        if !pending {
+            return Ok(());
+        }
+
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let pid = peer_pid(stream.as_raw_fd())?;
+                let Some(process) = processes
+                    .iter_mut()
+                    .find(|p| p.pid == pid && p.name == "ingress" && !p.fds_sent)
+                else {
+                    continue;
+                };
+
+                send_fds(stream.as_raw_fd(), &[allocator_fd, ingress_queue_fd])?;
+                process.fds_sent = true;
+                println!("sent fds to {}: pid={}", process.name, process.pid);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= timeout {
+                    return Err("timed out waiting for process UDS connections".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 fn monitor_processes(
     shutdown_requested: Arc<AtomicBool>,
     processes: &mut [TrackedProcess],
@@ -406,25 +567,26 @@ fn monitor_processes(
         return Err(std::io::Error::last_os_error().into());
     }
 
-    let mut epoll_closed = false;
-    let result = (|| -> Result<(), Box<dyn Error>> {
-        for (index, process) in processes.iter().enumerate() {
-            let mut event = libc::epoll_event {
-                events: libc::EPOLLIN as u32,
-                u64: index as u64,
-            };
-            let rc =
-                unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, process.pidfd, &mut event) };
-            if rc < 0 {
-                return Err(std::io::Error::last_os_error().into());
+    for (index, process) in processes.iter().enumerate() {
+        let mut event = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: index as u64,
+        };
+        let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, process.pidfd, &mut event) };
+        if rc < 0 {
+            unsafe {
+                libc::close(epoll_fd);
             }
+            return Err(std::io::Error::last_os_error().into());
         }
+    }
 
-        let mut shutdown_started = false;
-        let mut force_kill_sent = false;
-        let mut shutdown_deadline = Instant::now();
-        let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
+    let mut shutdown_started = false;
+    let mut force_kill_sent = false;
+    let mut shutdown_deadline = Instant::now();
+    let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
 
+    let result = (|| -> Result<(), Box<dyn Error>> {
         loop {
             if shutdown_requested.load(Ordering::Relaxed) && !shutdown_started {
                 println!("core received SIGINT, shutting down tracked processes");
@@ -446,13 +608,12 @@ fn monitor_processes(
                 force_kill_sent = true;
             }
 
-            let timeout_ms = 1000;
             let ready = unsafe {
                 libc::epoll_wait(
                     epoll_fd,
                     events.as_mut_ptr(),
                     events.len() as i32,
-                    timeout_ms,
+                    1000,
                 )
             };
             if ready < 0 {
@@ -490,14 +651,9 @@ fn monitor_processes(
         Ok(())
     })();
 
-    if !epoll_closed {
-        unsafe {
-            libc::close(epoll_fd);
-        }
-        epoll_closed = true;
+    unsafe {
+        libc::close(epoll_fd);
     }
-
-    let _ = epoll_closed;
     result
 }
 
@@ -505,7 +661,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let config = load_config(&args.config)?;
 
-    let _allocator_region = AllocatorRegion::create(config.allocator_size)?;
+    let uds_listener = UdsListenerGuard::bind(&config.uds_path)?;
+
+    let allocator_region = AllocatorRegion::create(config.allocator_size)?;
     let ingress_sigverify_queue_region =
         IngressSigverifyQueueRegion::create(config.ingress.output_queue_size)?;
     let sigverify_scheduler_queue_region =
@@ -542,9 +700,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    let ingress = posix_spawn_process("ingress", &config.ingress.binary)?;
-    let mut processes = vec![ingress];
-    monitor_processes(shutdown_requested, &mut processes)?;
+    let mut processes = vec![posix_spawn_process(
+        "ingress",
+        &config.ingress.binary,
+        &[
+            "--uds-path".to_string(),
+            config.uds_path.to_string_lossy().into_owned(),
+        ],
+    )?];
 
+    dispatch_initial_fds(
+        &uds_listener.listener,
+        &mut processes,
+        allocator_region.file.as_raw_fd(),
+        ingress_sigverify_queue_region.file.as_raw_fd(),
+    )?;
+
+    monitor_processes(shutdown_requested, &mut processes)?;
     Ok(())
 }

@@ -156,6 +156,8 @@ dependencies = [
 name = "ingress"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "libc",
  "rts-alloc",
  "shaq",
  "signal-hook",

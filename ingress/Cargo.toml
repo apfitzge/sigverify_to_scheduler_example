@@ -7,3 +7,5 @@ edition = "2024"
 shaq = { workspace = true }
 rts-alloc = { workspace = true }
 signal-hook = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
