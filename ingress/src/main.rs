@@ -138,10 +138,12 @@ fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
 }
 
 fn run_ingress_thread(
+    thread_index: usize,
     allocator_fd: OwnedFd,
     queue_fd: OwnedFd,
     cadence_interval_ns: u64,
     sent_messages: Arc<AtomicU64>,
+    outstanding_allocations_by_thread: Arc<Vec<AtomicU64>>,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     const PACKET_SIZE: u32 = 4096;
@@ -160,6 +162,8 @@ fn run_ingress_thread(
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
+        outstanding_allocations_by_thread[thread_index]
+            .store(allocator.outstanding_allocation_bytes() as u64, Ordering::Relaxed);
 
         while Instant::now() < next_tick {
             std::hint::spin_loop();
@@ -203,6 +207,7 @@ fn run_ingress_thread(
             next_tick += tick;
         }
     }
+    outstanding_allocations_by_thread[thread_index].store(0, Ordering::Relaxed);
 
     Ok(())
 }
@@ -220,22 +225,30 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let sent_messages = Arc::new(AtomicU64::new(0));
+    let outstanding_allocations_by_thread = Arc::new(
+        (0..runtime_config.num_threads)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>(),
+    );
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
     let mut handles: Vec<JoinHandle<Result<(), String>>> =
         Vec::with_capacity(runtime_config.num_threads);
-    for _ in 0..runtime_config.num_threads {
+    for thread_index in 0..runtime_config.num_threads {
         let worker_shutdown = Arc::clone(&shutdown_requested);
         let worker_sent_messages = Arc::clone(&sent_messages);
+        let worker_outstanding_allocations = Arc::clone(&outstanding_allocations_by_thread);
         let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
         let thread_queue_fd = dup_fd(queue_fd.as_raw_fd())?;
         let cadence_interval_ns = runtime_config.cadence_interval_ns;
         handles.push(std::thread::spawn(move || {
             run_ingress_thread(
+                thread_index,
                 thread_allocator_fd,
                 thread_queue_fd,
                 cadence_interval_ns,
                 worker_sent_messages,
+                worker_outstanding_allocations,
                 worker_shutdown,
             )
             .map_err(|err| err.to_string())
@@ -245,7 +258,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !shutdown_requested.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
         let per_sec = sent_messages.swap(0, Ordering::Relaxed);
-        println!("[INGRESS] sent_messages_per_sec={}", per_sec);
+        let outstanding_allocations_bytes: u64 = outstanding_allocations_by_thread
+            .iter()
+            .map(|v| v.load(Ordering::Relaxed))
+            .sum();
+        println!(
+            "[INGRESS] sent_messages_per_sec={}, outstanding_allocation_bytes={}",
+            per_sec, outstanding_allocations_bytes
+        );
     }
 
     for handle in handles {
