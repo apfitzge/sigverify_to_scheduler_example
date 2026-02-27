@@ -1,6 +1,7 @@
 //! Shared types for sigverify -> scheduler communication.
 //!
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SigverifySchedulerMessage {
     /// See [`tpu_message_flags`] for details.
     pub flags: u8,

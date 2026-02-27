@@ -9,3 +9,5 @@ rts-alloc = { workspace = true }
 signal-hook = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
+ingress_sigverify_types = { workspace = true }
+sigverify_scheduler_types = { workspace = true }

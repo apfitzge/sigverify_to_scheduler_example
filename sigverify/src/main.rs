@@ -1,11 +1,16 @@
 use clap::Parser;
+use ingress_sigverify_types::IngressSigverifyMessage;
+use rts_alloc::FreeOnlyAllocator;
+use shaq::mpmc::{Consumer as MpmcConsumer, Producer as MpmcProducer};
+use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(name = "sigverify")]
@@ -83,23 +88,99 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    const BATCH_SIZE: usize = 8;
+
     let args = Args::parse();
 
     let stream = connect_uds(&args.uds_path)?;
     let fds = recv_fds(stream.as_raw_fd())?;
-    println!(
-        "sigverify received shared fds: allocator_fd={}, ingress_queue_fd={}, sigverify_scheduler_queue_fd={}",
-        fds[0].as_raw_fd(),
-        fds[1].as_raw_fd(),
-        fds[2].as_raw_fd()
-    );
+
+    let mut fds_iter = fds.into_iter();
+    let allocator_file = File::from(fds_iter.next().ok_or("missing allocator fd")?);
+    let ingress_queue_file = File::from(fds_iter.next().ok_or("missing ingress queue fd")?);
+    let scheduler_queue_file =
+        File::from(fds_iter.next().ok_or("missing sigverify->scheduler queue fd")?);
+
+    let allocator = FreeOnlyAllocator::join(&allocator_file)?;
+    let ingress_queue = unsafe { MpmcConsumer::<IngressSigverifyMessage>::join(&ingress_queue_file)? };
+    let scheduler_queue =
+        unsafe { MpmcProducer::<SigverifySchedulerMessage>::join(&scheduler_queue_file)? };
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
     println!("sigverify started");
+    let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
+    let mut pending_write = Vec::with_capacity(BATCH_SIZE);
+    let mut passed_txs: u64 = 0;
+    let mut rejected_txs: u64 = 0;
+    let mut next_stats_print = Instant::now() + Duration::from_secs(1);
+    let mut did_work = false;
     while !shutdown_requested.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(200));
+        let now = Instant::now();
+        if now >= next_stats_print {
+            println!(
+                "sigverify stats: passed_txs={}, rejected_txs={}",
+                passed_txs, rejected_txs
+            );
+            next_stats_print = now + Duration::from_secs(1);
+        }
+
+        // First, flush any pending scheduler writes from previous iteration.
+        if !pending_write.is_empty() {
+            if scheduler_queue.try_write_slice(&pending_write) {
+                passed_txs += pending_write.len() as u64;
+                pending_write.clear();
+                did_work = true;
+            } else if !shutdown_requested.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+                continue;
+            }
+        }
+
+        outgoing_batch.clear();
+        if let Some(batch_iter) = ingress_queue.try_read_batch(BATCH_SIZE) {
+            for message in batch_iter {
+                let packet_ptr = unsafe { allocator.ptr_from_offset(message.packet_offset as usize) };
+                let first_byte = unsafe { *packet_ptr.as_ptr() };
+
+                if first_byte > 200 {
+                    unsafe { allocator.free_offset(message.packet_offset as usize) };
+                    rejected_txs += 1;
+                    continue;
+                }
+
+                outgoing_batch.push(SigverifySchedulerMessage {
+                    flags: message.flags,
+                    src_addr: message.src_addr,
+                    packet_offset: message.packet_offset,
+                    packet_length: message.packet_length,
+                });
+            }
+        }
+
+        if !outgoing_batch.is_empty() {
+            if scheduler_queue.try_write_slice(&outgoing_batch) {
+                passed_txs += outgoing_batch.len() as u64;
+                did_work = true;
+            } else {
+                pending_write.clear();
+                pending_write.extend_from_slice(&outgoing_batch);
+                if shutdown_requested.load(Ordering::Relaxed) {
+                    for message in &pending_write {
+                        unsafe { allocator.free_offset(message.packet_offset as usize) };
+                    }
+                    pending_write.clear();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        if !did_work {
+            std::hint::spin_loop();
+        }
+        did_work = false;
     }
     println!("sigverify shutting down");
 
