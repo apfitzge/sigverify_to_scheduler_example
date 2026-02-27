@@ -12,3 +12,11 @@ libc = { workspace = true }
 ingress_sigverify_types = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+solana-transaction = { workspace = true }
+solana-message = { workspace = true }
+solana-keypair = { workspace = true }
+solana-address = { workspace = true }
+solana-hash = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-instruction = { workspace = true }
+wincode = { workspace = true }

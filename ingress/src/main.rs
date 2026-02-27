@@ -3,6 +3,14 @@ use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
 use shaq::mpmc::Producer as MpmcProducer;
 use serde::Deserialize;
+use solana_address::Address;
+use solana_hash::Hash;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_keypair::Signer;
+use solana_message::{VersionedMessage, v1};
+use solana_system_interface::program as system_program;
+use solana_transaction::versioned::VersionedTransaction;
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -12,6 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+const FROM_OFFSET: usize = 42;
+const TO_OFFSET: usize = FROM_OFFSET + 32;
+const SIGNATURE_SIZE: usize = 64;
 
 #[derive(Debug, Parser)]
 #[command(name = "ingress")]
@@ -29,6 +41,8 @@ struct IngressRuntimeConfig {
     cadence_interval_ns: u64,
     #[serde(default = "default_num_threads")]
     num_threads: usize,
+    #[serde(default = "default_keypair_pool_size")]
+    keypair_pool_size: usize,
 }
 
 fn default_cadence_interval_ns() -> u64 {
@@ -39,11 +53,16 @@ fn default_num_threads() -> usize {
     1
 }
 
+fn default_keypair_pool_size() -> usize {
+    64
+}
+
 impl Default for IngressRuntimeConfig {
     fn default() -> Self {
         Self {
             cadence_interval_ns: default_cadence_interval_ns(),
             num_threads: default_num_threads(),
+            keypair_pool_size: default_keypair_pool_size(),
         }
     }
 }
@@ -126,6 +145,9 @@ fn load_runtime_config(config_path: Option<&PathBuf>) -> Result<IngressRuntimeCo
     if config.cadence_interval_ns == 0 {
         return Err("cadence_interval_ns must be greater than zero".into());
     }
+    if config.keypair_pool_size == 0 {
+        return Err("keypair_pool_size must be greater than zero".into());
+    }
     Ok(config)
 }
 
@@ -142,11 +164,11 @@ fn run_ingress_thread(
     allocator_fd: OwnedFd,
     queue_fd: OwnedFd,
     cadence_interval_ns: u64,
+    keypair_pool_size: usize,
     sent_messages: Arc<AtomicU64>,
     outstanding_allocations_by_thread: Arc<Vec<AtomicU64>>,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
-    const PACKET_SIZE: u32 = 4096;
     const BATCH_SIZE: usize = 64;
     let tick = Duration::from_nanos(cadence_interval_ns);
 
@@ -154,9 +176,16 @@ fn run_ingress_thread(
     let queue_file = File::from(queue_fd);
     let allocator = Allocator::join(&allocator_file)?;
     let queue = unsafe { MpmcProducer::<IngressSigverifyMessage>::join(&queue_file)? };
+    let keypairs: Vec<Keypair> = (0..keypair_pool_size).map(|_| Keypair::new()).collect();
 
     let mut next_tick = Instant::now() + tick;
-    let mut fill_value: u8 = 0;
+    let mut next_destination: u64 = 0;
+    let recent_blockhash = Hash::new_from_array([7u8; 32]);
+    let template = build_transfer_template(
+        keypairs.first().ok_or("missing template keypair")?,
+        destination_address(0),
+        &recent_blockhash,
+    )?;
     let mut allocated_ptrs = Vec::with_capacity(BATCH_SIZE);
     let mut messages = Vec::with_capacity(BATCH_SIZE);
 
@@ -172,22 +201,38 @@ fn run_ingress_thread(
         allocated_ptrs.clear();
         messages.clear();
         for _ in 0..BATCH_SIZE {
-            let Some(ptr) = allocator.allocate(PACKET_SIZE) else {
+            let from_keypair = &keypairs[(next_destination as usize) % keypairs.len()];
+            let destination = destination_address(next_destination);
+            next_destination = next_destination.wrapping_add(1);
+
+            let packet_length = template.serialized_tx.len();
+            let Some(ptr) = allocator.allocate(packet_length as u32) else {
                 allocator.clean_remote_free_lists();
                 break;
             };
 
-            unsafe {
-                ptr.as_ptr().write_bytes(fill_value, PACKET_SIZE as usize);
-            }
-            fill_value = fill_value.wrapping_add(1);
+            let tx_slice = unsafe {
+                let tx_ptr = ptr.as_ptr();
+                std::slice::from_raw_parts_mut(tx_ptr, packet_length)
+            };
+            tx_slice.copy_from_slice(&template.serialized_tx);
+
+            tx_slice[FROM_OFFSET..FROM_OFFSET + 32].copy_from_slice(from_keypair.pubkey().as_array());
+
+            tx_slice[TO_OFFSET..TO_OFFSET + 32].copy_from_slice(destination.as_array());
+
+            let signature_offset = packet_length - SIGNATURE_SIZE;
+            let message_slice = &tx_slice[..signature_offset];
+            let signature = from_keypair.sign_message(message_slice);
+            tx_slice[signature_offset..packet_length].copy_from_slice(signature.as_ref());
+
             let offset = unsafe { allocator.offset(ptr) };
 
             messages.push(IngressSigverifyMessage {
                 flags: 0,
                 src_addr: [0u8; 16],
                 packet_offset: offset as u64,
-                packet_length: PACKET_SIZE as u16,
+                packet_length: packet_length as u16,
             });
             allocated_ptrs.push(ptr);
         }
@@ -210,6 +255,106 @@ fn run_ingress_thread(
     outstanding_allocations_by_thread[thread_index].store(0, Ordering::Relaxed);
 
     Ok(())
+}
+
+struct TransferTemplate {
+    serialized_tx: Vec<u8>,
+}
+
+fn destination_address(counter: u64) -> Address {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&counter.to_le_bytes());
+    Address::new_from_array(bytes)
+}
+
+fn build_transfer_template(
+    from_keypair: &Keypair,
+    to_address: Address,
+    recent_blockhash: &Hash,
+) -> Result<TransferTemplate, Box<dyn Error>> {
+    let instruction = build_system_transfer_instruction(from_keypair.pubkey(), to_address, 1);
+    let message = v1::Message::try_compile_with_config(
+        &from_keypair.pubkey(),
+        &[instruction],
+        recent_blockhash.clone(),
+        v1::TransactionConfig::empty(),
+    )?;
+    let transaction = VersionedTransaction::try_new(VersionedMessage::V1(message), &[from_keypair])?;
+    let serialized_tx = wincode::serialize(&transaction)?;
+    let packet_length = serialized_tx.len();
+    if packet_length > u16::MAX as usize {
+        return Err("serialized transaction exceeds u16 packet length".into());
+    }
+    if packet_length < SIGNATURE_SIZE {
+        return Err("serialized transaction too small for trailing signature".into());
+    }
+
+    if FROM_OFFSET + 32 > packet_length || TO_OFFSET + 32 > packet_length {
+        return Err("hard-coded key offsets out of bounds for serialized template".into());
+    }
+    if serialized_tx[TO_OFFSET..TO_OFFSET + 32] != *to_address.as_array() {
+        return Err(format!(
+            "to_offset assertion failed: expected key at offset {}",
+            TO_OFFSET
+        )
+        .into());
+    }
+    if serialized_tx[FROM_OFFSET..FROM_OFFSET + 32] != *from_keypair.pubkey().as_array() {
+        return Err(format!(
+            "from_offset assertion failed: expected key at offset {}",
+            FROM_OFFSET
+        )
+        .into());
+    }
+
+    Ok(TransferTemplate {
+        serialized_tx,
+    })
+}
+
+fn build_system_transfer_instruction(from: Address, to: Address, lamports: u64) -> Instruction {
+    // SystemInstruction::Transfer bincode payload:
+    // u32 enum discriminant (2) + u64 lamports (little-endian)
+    let mut data = Vec::with_capacity(12);
+    data.extend_from_slice(&2u32.to_le_bytes());
+    data.extend_from_slice(&lamports.to_le_bytes());
+
+    Instruction {
+        program_id: system_program::id(),
+        accounts: vec![AccountMeta::new(from, true), AccountMeta::new(to, false)],
+        data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_template_offsets_are_correct() -> Result<(), Box<dyn Error>> {
+        let from = Keypair::new();
+        let to = destination_address(42);
+        let recent_blockhash = Hash::new_from_array([9u8; 32]);
+        let template = build_transfer_template(&from, to, &recent_blockhash)?;
+        let bytes = &template.serialized_tx;
+
+        assert!(bytes.len() > SIGNATURE_SIZE);
+        assert!(TO_OFFSET + 32 <= bytes.len());
+        assert!(FROM_OFFSET + 32 <= bytes.len());
+
+        assert_eq!(&bytes[TO_OFFSET..TO_OFFSET + 32], to.as_array());
+        assert_eq!(&bytes[FROM_OFFSET..FROM_OFFSET + 32], from.pubkey().as_array());
+
+        let signature_offset = bytes.len() - SIGNATURE_SIZE;
+        let expected_signature = from.sign_message(&bytes[..signature_offset]);
+        assert_eq!(
+            &bytes[signature_offset..],
+            expected_signature.as_ref(),
+            "trailing 64 bytes should be the message signature"
+        );
+
+        Ok(())
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -241,12 +386,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
         let thread_queue_fd = dup_fd(queue_fd.as_raw_fd())?;
         let cadence_interval_ns = runtime_config.cadence_interval_ns;
+        let keypair_pool_size = runtime_config.keypair_pool_size;
         handles.push(std::thread::spawn(move || {
             run_ingress_thread(
                 thread_index,
                 thread_allocator_fd,
                 thread_queue_fd,
                 cadence_interval_ns,
+                keypair_pool_size,
                 worker_sent_messages,
                 worker_outstanding_allocations,
                 worker_shutdown,
