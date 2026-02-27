@@ -29,6 +29,8 @@ struct Config {
 struct IngressConfig {
     binary: String,
     #[serde(default)]
+    fallback_binary: Option<String>,
+    #[serde(default)]
     config_path: Option<PathBuf>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
@@ -39,6 +41,8 @@ struct IngressConfig {
 struct SigverifyConfig {
     binary: String,
     #[serde(default)]
+    fallback_binary: Option<String>,
+    #[serde(default)]
     config_path: Option<PathBuf>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
@@ -48,6 +52,8 @@ struct SigverifyConfig {
 #[derive(Debug, Deserialize)]
 struct SchedulerConfig {
     binary: String,
+    #[serde(default)]
+    fallback_binary: Option<String>,
     #[serde(default)]
     config_path: Option<PathBuf>,
     #[serde(default = "default_capture_stdio")]
@@ -77,16 +83,31 @@ struct ProcessArgs {
     scheduler: Vec<String>,
 }
 
+#[derive(Default)]
+struct BinarySelection {
+    ingress_use_fallback: bool,
+    sigverify_use_fallback: bool,
+    scheduler_use_fallback: bool,
+}
+
 pub fn run_orchestration_loop(
     config_path: &Path,
     shutdown_requested: Arc<AtomicBool>,
     restart_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
+    let mut binary_selection = BinarySelection::default();
+
     while !shutdown_requested.load(Ordering::Relaxed) {
         restart_requested.store(false, Ordering::Relaxed);
 
         let config = load_config(config_path)?;
-        let outcome = run_generation(&config, &shutdown_requested, &restart_requested)?;
+        let outcome = run_generation(
+            &config,
+            &binary_selection,
+            &shutdown_requested,
+            &restart_requested,
+        )?;
+        update_binary_selection_from_outcome(&mut binary_selection, &outcome);
         if should_break_after_generation(outcome, &shutdown_requested) {
             break;
         }
@@ -97,6 +118,7 @@ pub fn run_orchestration_loop(
 
 fn run_generation(
     config: &Config,
+    binary_selection: &BinarySelection,
     shutdown_requested: &Arc<AtomicBool>,
     restart_requested: &Arc<AtomicBool>,
 ) -> Result<MonitorOutcome, Box<dyn Error>> {
@@ -116,7 +138,7 @@ fn run_generation(
     )?;
 
     let outcome = (|| -> Result<MonitorOutcome, Box<dyn Error>> {
-        let mut processes = spawn_processes(config, &process_args)?;
+        let mut processes = spawn_processes(config, binary_selection, &process_args)?;
         dispatch_initial_fds(
             resources.uds_listener.listener(),
             &mut processes,
@@ -222,24 +244,37 @@ fn build_args(uds_path: &Path, config_path: Option<&PathBuf>, num_workers: Optio
 
 fn spawn_processes(
     config: &Config,
+    binary_selection: &BinarySelection,
     process_args: &ProcessArgs,
 ) -> Result<Vec<crate::process::TrackedProcess>, Box<dyn Error>> {
     Ok(vec![
         posix_spawn_process(
             "ingress",
-            &config.ingress.binary,
+            selected_binary(
+                &config.ingress.binary,
+                config.ingress.fallback_binary.as_deref(),
+                binary_selection.ingress_use_fallback,
+            ),
             &process_args.ingress,
             config.ingress.capture_stdio,
         )?,
         posix_spawn_process(
             "sigverify",
-            &config.sigverify.binary,
+            selected_binary(
+                &config.sigverify.binary,
+                config.sigverify.fallback_binary.as_deref(),
+                binary_selection.sigverify_use_fallback,
+            ),
             &process_args.sigverify,
             config.sigverify.capture_stdio,
         )?,
         posix_spawn_process(
             "scheduler",
-            &config.scheduler.binary,
+            selected_binary(
+                &config.scheduler.binary,
+                config.scheduler.fallback_binary.as_deref(),
+                binary_selection.scheduler_use_fallback,
+            ),
             &process_args.scheduler,
             config.scheduler.capture_stdio,
         )?,
@@ -266,13 +301,43 @@ fn should_break_after_generation(
 ) -> bool {
     match outcome {
         MonitorOutcome::Shutdown => true,
-        MonitorOutcome::Restart => {
+        MonitorOutcome::Restart { .. } => {
             if shutdown_requested.load(Ordering::Relaxed) {
                 return true;
             }
             println!("restarting generation with fresh config and memory regions");
             false
         }
+    }
+}
+
+fn update_binary_selection_from_outcome(
+    binary_selection: &mut BinarySelection,
+    outcome: &MonitorOutcome,
+) {
+    let MonitorOutcome::Restart { crashed_processes } = outcome else {
+        return;
+    };
+
+    for process_name in crashed_processes {
+        match *process_name {
+            "ingress" => binary_selection.ingress_use_fallback = true,
+            "sigverify" => binary_selection.sigverify_use_fallback = true,
+            "scheduler" => binary_selection.scheduler_use_fallback = true,
+            _ => {}
+        }
+    }
+}
+
+fn selected_binary<'a>(
+    primary: &'a str,
+    fallback: Option<&'a str>,
+    use_fallback: bool,
+) -> &'a str {
+    if use_fallback {
+        fallback.unwrap_or(primary)
+    } else {
+        primary
     }
 }
 

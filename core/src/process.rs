@@ -29,7 +29,7 @@ pub enum ProcessStatus {
 
 pub enum MonitorOutcome {
     Shutdown,
-    Restart,
+    Restart { crashed_processes: Vec<&'static str> },
 }
 
 impl Drop for TrackedProcess {
@@ -115,10 +115,11 @@ pub fn posix_spawn_process(
 
     let pidfd = pidfd_open(pid)?;
     println!(
-        "spawned {}: pid={}, exec_path={}",
+        "spawned {}: pid={}, binary={}, args={:?}",
         name,
         pid,
-        exec_path.display()
+        exec_path.display(),
+        args
     );
     Ok(TrackedProcess {
         name,
@@ -180,7 +181,9 @@ pub fn monitor_processes(
     let mut shutdown_deadline = Instant::now();
     let mut last_statuses: Vec<Option<ProcessStatus>> = vec![None; processes.len()];
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
-    let mut outcome = MonitorOutcome::Restart;
+    let mut outcome = MonitorOutcome::Restart {
+        crashed_processes: Vec::new(),
+    };
 
     let result = (|| -> Result<MonitorOutcome, Box<dyn Error>> {
         loop {
@@ -191,11 +194,14 @@ pub fn monitor_processes(
                     Some("SIGINT")
                 } else if restart_requested.load(Ordering::Relaxed) {
                     println!("core received SIGUSR1, restarting child processes");
-                    outcome = MonitorOutcome::Restart;
+                    outcome = MonitorOutcome::Restart {
+                        crashed_processes: Vec::new(),
+                    };
                     Some("SIGUSR1")
                 } else if any_process_exited(processes) {
+                    let crashed_processes = exited_process_names(processes);
                     println!("child process exited; restarting all child processes");
-                    outcome = MonitorOutcome::Restart;
+                    outcome = MonitorOutcome::Restart { crashed_processes };
                     Some("child_exit")
                 } else {
                     None
@@ -352,4 +358,14 @@ fn any_process_exited(processes: &[TrackedProcess]) -> bool {
     processes
         .iter()
         .any(|p| matches!(p.status, ProcessStatus::Exited(_)))
+}
+
+fn exited_process_names(processes: &[TrackedProcess]) -> Vec<&'static str> {
+    processes
+        .iter()
+        .filter_map(|process| match process.status {
+            ProcessStatus::Exited(_) => Some(process.name),
+            ProcessStatus::Running => None,
+        })
+        .collect()
 }
