@@ -4,6 +4,9 @@ members = [
     "scheduler",
     "sigverify",
     "ingress",
+    "ingress_sigverify_types",
+    "sigverify_scheduler_types",
+    "scheduler_worker_types",
 ]
 resolver = "2"
 
@@ -12,3 +15,6 @@ shaq = { git = "https://github.com/anza-xyz/shaq.git", rev = "9e8c939e6149fb2e6a
 rts-alloc = { git = "https://github.com/anza-xyz/rts-alloc.git", rev = "f4634ad9e25cc6ce1abd7d80e1c72683b57df509" }
 clap = { version = "4.5.31", features = ["derive"] }
 libc = "0.2"
+ingress_sigverify_types = { path = "ingress_sigverify_types" }
+sigverify_scheduler_types = { path = "sigverify_scheduler_types" }
+scheduler_worker_types = { path = "scheduler_worker_types" }

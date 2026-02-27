@@ -103,6 +103,7 @@ name = "core"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "ingress_sigverify_types",
  "libc",
  "rts-alloc",
  "shaq",
@@ -121,6 +122,10 @@ dependencies = [
  "rts-alloc",
  "shaq",
 ]
+
+[[package]]
+name = "ingress_sigverify_types"
+version = "0.1.0"
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -176,6 +181,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "scheduler_worker_types"
+version = "0.1.0"
+
+[[package]]
 name = "shaq"
 version = "1.0.2"
 source = "git+https://github.com/anza-xyz/shaq.git?rev=9e8c939e6149fb2e6a7570f84bef67f5421bbc68#9e8c939e6149fb2e6a7570f84bef67f5421bbc68"
@@ -191,6 +200,10 @@ dependencies = [
  "rts-alloc",
  "shaq",
 ]
+
+[[package]]
+name = "sigverify_scheduler_types"
+version = "0.1.0"
 
 [[package]]
 name = "strsim"
