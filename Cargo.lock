@@ -106,6 +106,7 @@ dependencies = [
  "ingress_sigverify_types",
  "libc",
  "rts-alloc",
+ "scheduler_worker_types",
  "shaq",
  "sigverify_scheduler_types",
 ]
