@@ -3,11 +3,11 @@ use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
 use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
 use serde::Deserialize;
-use shaq::mpmc::{minimum_file_size as mpmc_minimum_file_size, Producer as MpmcProducer};
-use shaq::spsc::{minimum_file_size as spsc_minimum_file_size, Producer as SpscProducer};
+use shaq::mpmc::{Producer as MpmcProducer, minimum_file_size as mpmc_minimum_file_size};
+use shaq::spsc::{Producer as SpscProducer, minimum_file_size as spsc_minimum_file_size};
 use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -15,8 +15,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -53,12 +53,11 @@ struct IngressConfig {
 
 #[derive(Debug, Deserialize)]
 struct SigverifyConfig {
-    #[serde(rename = "binary")]
-    _binary: String,
-    #[serde(default, rename = "config_path")]
-    _config_path: Option<PathBuf>,
-    #[serde(default = "default_capture_stdio", rename = "capture_stdio")]
-    _capture_stdio: bool,
+    binary: String,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
+    #[serde(default = "default_capture_stdio")]
+    capture_stdio: bool,
     output_queue_size: usize,
 }
 
@@ -88,7 +87,7 @@ struct IngressSigverifyQueueRegion {
 }
 
 struct SigverifySchedulerQueueRegion {
-    _file: File,
+    file: File,
     _producer: MpmcProducer<SigverifySchedulerMessage>,
     capacity_elements: usize,
     file_size_bytes: usize,
@@ -215,7 +214,7 @@ impl SigverifySchedulerQueueRegion {
             unsafe { MpmcProducer::<SigverifySchedulerMessage>::create(&file, file_size_bytes)? };
 
         Ok(Self {
-            _file: file,
+            file,
             _producer: producer,
             capacity_elements,
             file_size_bytes,
@@ -426,7 +425,12 @@ fn posix_spawn_process(
     }
 
     let pidfd = pidfd_open(pid)?;
-    println!("spawned {}: pid={}", name, pid);
+    println!(
+        "spawned {}: pid={}, exec_path={}",
+        name,
+        pid,
+        exec_path.display()
+    );
     Ok(TrackedProcess {
         name,
         pid,
@@ -490,7 +494,9 @@ fn format_wait_status(wait_status: i32) -> String {
 fn process_status_text(process: &TrackedProcess) -> String {
     match process.status {
         ProcessStatus::Running => "running".to_string(),
-        ProcessStatus::Exited(wait_status) => format!("exited ({})", format_wait_status(wait_status)),
+        ProcessStatus::Exited(wait_status) => {
+            format!("exited ({})", format_wait_status(wait_status))
+        }
     }
 }
 
@@ -570,6 +576,7 @@ fn dispatch_initial_fds(
     processes: &mut [TrackedProcess],
     allocator_fd: RawFd,
     ingress_queue_fd: RawFd,
+    sigverify_scheduler_queue_fd: RawFd,
 ) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let timeout = Duration::from_secs(10);
@@ -582,7 +589,7 @@ fn dispatch_initial_fds(
             }
         }
 
-        let pending = processes.iter().any(|p| p.name == "ingress" && !p.fds_sent);
+        let pending = processes.iter().any(|p| !p.fds_sent);
         if !pending {
             return Ok(());
         }
@@ -590,14 +597,17 @@ fn dispatch_initial_fds(
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let pid = peer_pid(stream.as_raw_fd())?;
-                let Some(process) = processes
-                    .iter_mut()
-                    .find(|p| p.pid == pid && p.name == "ingress" && !p.fds_sent)
+                let Some(process) = processes.iter_mut().find(|p| p.pid == pid && !p.fds_sent)
                 else {
                     continue;
                 };
 
-                send_fds(stream.as_raw_fd(), &[allocator_fd, ingress_queue_fd])?;
+                let fds: &[RawFd] = match process.name {
+                    "ingress" => &[allocator_fd, ingress_queue_fd],
+                    "sigverify" => &[allocator_fd, ingress_queue_fd, sigverify_scheduler_queue_fd],
+                    _ => continue,
+                };
+                send_fds(stream.as_raw_fd(), fds)?;
                 process.fds_sent = true;
                 println!("sent fds to {}: pid={}", process.name, process.pid);
             }
@@ -626,7 +636,8 @@ fn monitor_processes(
             events: libc::EPOLLIN as u32,
             u64: index as u64,
         };
-        let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, process.pidfd, &mut event) };
+        let rc =
+            unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, process.pidfd, &mut event) };
         if rc < 0 {
             unsafe {
                 libc::close(epoll_fd);
@@ -663,12 +674,7 @@ fn monitor_processes(
             }
 
             let ready = unsafe {
-                libc::epoll_wait(
-                    epoll_fd,
-                    events.as_mut_ptr(),
-                    events.len() as i32,
-                    1000,
-                )
+                libc::epoll_wait(epoll_fd, events.as_mut_ptr(), events.len() as i32, 1000)
             };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
@@ -736,19 +742,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("allocator: file_size={}", config.allocator_size);
     println!(
         "ingress->sigverify queue: capacity_elements={}, file_size={}",
-        ingress_sigverify_queue_region.capacity_elements, ingress_sigverify_queue_region.file_size_bytes
+        ingress_sigverify_queue_region.capacity_elements,
+        ingress_sigverify_queue_region.file_size_bytes
     );
     println!(
         "sigverify->scheduler queue: capacity_elements={}, file_size={}",
-        sigverify_scheduler_queue_region.capacity_elements, sigverify_scheduler_queue_region.file_size_bytes
+        sigverify_scheduler_queue_region.capacity_elements,
+        sigverify_scheduler_queue_region.file_size_bytes
     );
     println!(
         "scheduler->worker queues: count={}, capacity_elements={}, file_size={}",
-        scheduler_to_worker_queues.count, scheduler_to_worker_queues.capacity_elements, scheduler_to_worker_queues.file_size_bytes
+        scheduler_to_worker_queues.count,
+        scheduler_to_worker_queues.capacity_elements,
+        scheduler_to_worker_queues.file_size_bytes
     );
     println!(
         "worker->scheduler queues: count={}, capacity_elements={}, file_size={}",
-        worker_to_scheduler_queues.count, worker_to_scheduler_queues.capacity_elements, worker_to_scheduler_queues.file_size_bytes
+        worker_to_scheduler_queues.count,
+        worker_to_scheduler_queues.capacity_elements,
+        worker_to_scheduler_queues.file_size_bytes
     );
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
@@ -763,18 +775,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         ingress_args.push(config_path.to_string_lossy().into_owned());
     }
 
-    let mut processes = vec![posix_spawn_process(
-        "ingress",
-        &config.ingress.binary,
-        &ingress_args,
-        config.ingress.capture_stdio,
-    )?];
+    let mut sigverify_args = vec![
+        "--uds-path".to_string(),
+        config.uds_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(config_path) = &config.sigverify.config_path {
+        sigverify_args.push("--config".to_string());
+        sigverify_args.push(config_path.to_string_lossy().into_owned());
+    }
+
+    let mut processes = vec![
+        posix_spawn_process(
+            "ingress",
+            &config.ingress.binary,
+            &ingress_args,
+            config.ingress.capture_stdio,
+        )?,
+        posix_spawn_process(
+            "sigverify",
+            &config.sigverify.binary,
+            &sigverify_args,
+            config.sigverify.capture_stdio,
+        )?,
+    ];
 
     dispatch_initial_fds(
         &uds_listener.listener,
         &mut processes,
         allocator_region.file.as_raw_fd(),
         ingress_sigverify_queue_region.file.as_raw_fd(),
+        sigverify_scheduler_queue_region.file.as_raw_fd(),
     )?;
 
     monitor_processes(shutdown_requested, &mut processes)?;

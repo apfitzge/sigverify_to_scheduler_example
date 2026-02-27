@@ -14,9 +14,9 @@ output_queue_size = 1048576
 config_path = "./example_ingress_config.toml"
 
 [sigverify]
-binary = "sigverify"
+binary = "./target/debug/sigverify"
 capture_stdio = true
-# config_path = "./example_sigverify_config.toml"
+config_path = "./example_sigverify_config.toml"
 output_queue_size = 1048576
 
 [scheduler]
