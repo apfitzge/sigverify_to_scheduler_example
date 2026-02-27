@@ -229,10 +229,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let rejected_txs = Arc::new(AtomicU64::new(0));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    println!(
-        "sigverify started: num_threads={}",
-        runtime_config.num_threads
-    );
     let mut handles: Vec<JoinHandle<Result<(), String>>> =
         Vec::with_capacity(runtime_config.num_threads);
     for _ in 0..runtime_config.num_threads {
@@ -275,7 +271,5 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err(err.into());
         }
     }
-    println!("sigverify shutting down");
-
     Ok(())
 }

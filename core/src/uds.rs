@@ -95,7 +95,6 @@ pub fn dispatch_initial_fds(
                     _ => continue,
                 }
                 process.fds_sent = true;
-                println!("sent fds to {}: pid={}", process.name, process.pid);
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if start.elapsed() >= timeout {

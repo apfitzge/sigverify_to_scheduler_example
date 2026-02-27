@@ -30,9 +30,19 @@ pub enum ProcessStatus {
     Exited(i32),
 }
 
+#[derive(Clone, Copy)]
+pub enum RestartCause {
+    Sigusr1,
+    ChildExit,
+}
+
 pub enum MonitorOutcome {
     Shutdown,
-    Restart { crashed_processes: Vec<&'static str> },
+    Restart {
+        crashed_processes: Vec<&'static str>,
+        cause: RestartCause,
+        detected_at: Instant,
+    },
 }
 
 impl Drop for TrackedProcess {
@@ -117,13 +127,6 @@ pub fn posix_spawn_process(
     }
 
     let pidfd = pidfd_open(pid)?;
-    println!(
-        "spawned {}: pid={}, binary={}, args={:?}",
-        name,
-        pid,
-        exec_path.display(),
-        args
-    );
     Ok(TrackedProcess {
         name,
         pid,
@@ -199,31 +202,40 @@ pub fn monitor_processes(
     }
 
     let mut shutdown_started = false;
+    let mut shutdown_due_to_sigint = false;
     let mut force_kill_sent = false;
     let mut shutdown_deadline = Instant::now();
     let mut last_statuses: Vec<Option<ProcessStatus>> = vec![None; processes.len()];
+    let mut pending_status_print = false;
+    let mut status_print_deadline: Option<Instant> = None;
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
     let mut outcome = MonitorOutcome::Restart {
         crashed_processes: Vec::new(),
+        cause: RestartCause::Sigusr1,
+        detected_at: Instant::now(),
     };
 
     let result = (|| -> Result<MonitorOutcome, Box<dyn Error>> {
         loop {
             if !shutdown_started {
                 let reason = if shutdown_requested.load(Ordering::Relaxed) {
-                    println!("core received SIGINT, shutting down tracked processes");
                     outcome = MonitorOutcome::Shutdown;
+                    shutdown_due_to_sigint = true;
                     Some("SIGINT")
                 } else if restart_requested.load(Ordering::Relaxed) {
-                    println!("core received SIGUSR1, restarting child processes");
                     outcome = MonitorOutcome::Restart {
                         crashed_processes: Vec::new(),
+                        cause: RestartCause::Sigusr1,
+                        detected_at: Instant::now(),
                     };
                     Some("SIGUSR1")
                 } else if any_process_exited(processes) {
                     let crashed_processes = exited_process_names(processes);
-                    println!("child process exited; restarting all child processes");
-                    outcome = MonitorOutcome::Restart { crashed_processes };
+                    outcome = MonitorOutcome::Restart {
+                        crashed_processes,
+                        cause: RestartCause::ChildExit,
+                        detected_at: Instant::now(),
+                    };
                     Some("child_exit")
                 } else {
                     None
@@ -249,8 +261,25 @@ pub fn monitor_processes(
                 force_kill_sent = true;
             }
 
+            let now = Instant::now();
+            let wait_timeout_ms = if let Some(deadline) = status_print_deadline {
+                if deadline <= now {
+                    0
+                } else {
+                    let millis = deadline.duration_since(now).as_millis();
+                    i32::try_from(millis).unwrap_or(i32::MAX)
+                }
+            } else {
+                1000
+            };
+
             let ready = unsafe {
-                libc::epoll_wait(epoll_fd, events.as_mut_ptr(), events.len() as i32, 1000)
+                libc::epoll_wait(
+                    epoll_fd,
+                    events.as_mut_ptr(),
+                    events.len() as i32,
+                    wait_timeout_ms,
+                )
             };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
@@ -270,21 +299,33 @@ pub fn monitor_processes(
                 refresh_process_exit(process)?;
             }
 
+            let mut any_status_changed = false;
             for (index, process) in processes.iter().enumerate() {
                 let status_changed =
                     !matches!(last_statuses[index], Some(prev) if prev == process.status);
                 if status_changed {
-                    println!(
-                        "process status: name={}, pid={}, status={}",
-                        process.name,
-                        process.pid,
-                        process_status_text(process)
-                    );
                     last_statuses[index] = Some(process.status);
+                    any_status_changed = true;
                 }
+            }
+            if any_status_changed {
+                pending_status_print = true;
+                status_print_deadline = Some(Instant::now() + Duration::from_millis(50));
+            }
+
+            if pending_status_print
+                && status_print_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                && !shutdown_due_to_sigint
+            {
+                println!("[CORE] process_statuses: {}", process_status_summary(processes));
+                pending_status_print = false;
+                status_print_deadline = None;
             }
 
             if all_processes_exited(processes) {
+                if pending_status_print || shutdown_due_to_sigint {
+                    println!("[CORE] process_statuses: {}", process_status_summary(processes));
+                }
                 break;
             }
         }
@@ -380,6 +421,21 @@ fn any_process_exited(processes: &[TrackedProcess]) -> bool {
     processes
         .iter()
         .any(|p| matches!(p.status, ProcessStatus::Exited(_)))
+}
+
+fn process_status_summary(processes: &[TrackedProcess]) -> String {
+    processes
+        .iter()
+        .map(|process| {
+            format!(
+                "{}(pid={}):{}",
+                process.name,
+                process.pid,
+                process_status_text(process)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn parse_affinity_mask(mask: &str) -> Result<[u8; AFFINITY_SET_BYTES], Box<dyn Error>> {

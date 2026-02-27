@@ -17,22 +17,15 @@ pub struct AllocatorRegion {
 pub struct IngressSigverifyQueueRegion {
     pub file: File,
     _producer: MpmcProducer<IngressSigverifyMessage>,
-    pub capacity_elements: usize,
-    pub file_size_bytes: usize,
 }
 
 pub struct SigverifySchedulerQueueRegion {
     pub file: File,
     _producer: MpmcProducer<SigverifySchedulerMessage>,
-    pub capacity_elements: usize,
-    pub file_size_bytes: usize,
 }
 
 pub struct SchedulerWorkerQueueSet<T> {
     _queues: Vec<SpscQueueRegion<T>>,
-    pub count: usize,
-    pub capacity_elements: usize,
-    pub file_size_bytes: usize,
 }
 
 struct SpscQueueRegion<T> {
@@ -90,8 +83,6 @@ impl IngressSigverifyQueueRegion {
         Ok(Self {
             file,
             _producer: producer,
-            capacity_elements,
-            file_size_bytes,
         })
     }
 }
@@ -112,8 +103,6 @@ impl SigverifySchedulerQueueRegion {
         Ok(Self {
             file,
             _producer: producer,
-            capacity_elements,
-            file_size_bytes,
         })
     }
 }
@@ -172,12 +161,7 @@ fn create_spsc_queue_set<T>(
         });
     }
 
-    Ok(SchedulerWorkerQueueSet {
-        _queues: queues,
-        count: queue_count,
-        capacity_elements,
-        file_size_bytes,
-    })
+    Ok(SchedulerWorkerQueueSet { _queues: queues })
 }
 
 fn normalize_queue_capacity(

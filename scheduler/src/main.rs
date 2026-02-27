@@ -105,13 +105,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stream = connect_uds(&args.uds_path)?;
     let expected_fds = 2 + args.num_workers + args.num_workers;
     let mut fds = recv_fds(stream.as_raw_fd(), expected_fds)?;
-    println!(
-        "scheduler received shared fds: allocator_fd={}, sigverify_queue_fd={}, scheduler_to_worker_fds={}, worker_to_scheduler_fds={}",
-        fds[0].as_raw_fd(),
-        fds[1].as_raw_fd(),
-        args.num_workers,
-        args.num_workers
-    );
 
     let allocator_file = File::from(fds.remove(0));
     let sigverify_scheduler_queue_file = File::from(fds.remove(0));
@@ -138,7 +131,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    println!("scheduler started");
     let mut next_stats = Instant::now() + Duration::from_secs(1);
     let mut round_robin_worker = 0usize;
     let mut packets_seen_per_sec: u64 = 0;
@@ -256,7 +248,5 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         std::hint::spin_loop();
     }
-    println!("scheduler shutting down");
-
     Ok(())
 }

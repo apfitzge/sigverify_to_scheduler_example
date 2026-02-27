@@ -1,5 +1,5 @@
 use crate::process::{
-    MonitorOutcome, apply_current_thread_affinity_mask, apply_process_affinity_mask,
+    MonitorOutcome, RestartCause, apply_current_thread_affinity_mask, apply_process_affinity_mask,
     monitor_processes, posix_spawn_process,
 };
 use crate::shmem::{
@@ -104,6 +104,12 @@ struct ProcessArgs {
     scheduler: Vec<String>,
 }
 
+struct GenerationChangeInfo {
+    cause: RestartCause,
+    crashed_processes: Vec<&'static str>,
+    detected_at: Instant,
+}
+
 #[derive(Default)]
 struct BinarySelection {
     ingress_use_fallback: bool,
@@ -117,20 +123,39 @@ pub fn run_orchestration_loop(
     restart_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     let mut binary_selection = BinarySelection::default();
+    let mut pending_generation_change: Option<GenerationChangeInfo> = None;
+    let mut generation_id: u64 = 0;
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         restart_requested.store(false, Ordering::Relaxed);
+        generation_id += 1;
 
         let config = load_config(config_path)?;
         let outcome = run_generation(
             &config,
             &binary_selection,
+            generation_id,
+            pending_generation_change.take(),
             &shutdown_requested,
             &restart_requested,
         )?;
         update_binary_selection_from_outcome(&mut binary_selection, &outcome);
-        if should_break_after_generation(outcome, &shutdown_requested) {
-            break;
+        match outcome {
+            MonitorOutcome::Shutdown => break,
+            MonitorOutcome::Restart {
+                crashed_processes,
+                cause,
+                detected_at,
+            } => {
+                if shutdown_requested.load(Ordering::Relaxed) {
+                    break;
+                }
+                pending_generation_change = Some(GenerationChangeInfo {
+                    cause,
+                    crashed_processes,
+                    detected_at,
+                });
+            }
         }
     }
 
@@ -140,11 +165,12 @@ pub fn run_orchestration_loop(
 fn run_generation(
     config: &Config,
     binary_selection: &BinarySelection,
+    generation_id: u64,
+    generation_change: Option<GenerationChangeInfo>,
     shutdown_requested: &Arc<AtomicBool>,
     restart_requested: &Arc<AtomicBool>,
 ) -> Result<MonitorOutcome, Box<dyn Error>> {
     let resources = create_generation_resources(config)?;
-    log_region_sizes(config, &resources);
 
     let process_args = build_process_args(config, binary_selection);
     let scheduler_to_worker_queue_fds = resources.scheduler_to_worker_queues.fds();
@@ -171,6 +197,15 @@ fn run_generation(
             &scheduler_to_worker_queue_fds,
             &worker_to_scheduler_queue_fds,
         )?;
+        if let Some(change) = generation_change.as_ref() {
+            println!(
+                "[CORE] generation_changed: generation={}, cause={}, crashed_processes={}, detection_to_ready_ms={}",
+                generation_id,
+                restart_cause_text(change.cause),
+                crashed_processes_text(&change.crashed_processes),
+                change.detected_at.elapsed().as_millis()
+            );
+        }
 
         monitor_processes(
             Arc::clone(shutdown_requested),
@@ -204,32 +239,6 @@ fn create_generation_resources(config: &Config) -> Result<GenerationResources, B
                 config.scheduler.response_queue_size,
             )?,
     })
-}
-
-fn log_region_sizes(config: &Config, resources: &GenerationResources) {
-    println!("allocator: file_size={}", config.allocator_size);
-    println!(
-        "ingress->sigverify queue: capacity_elements={}, file_size={}",
-        resources.ingress_sigverify_queue_region.capacity_elements,
-        resources.ingress_sigverify_queue_region.file_size_bytes
-    );
-    println!(
-        "sigverify->scheduler queue: capacity_elements={}, file_size={}",
-        resources.sigverify_scheduler_queue_region.capacity_elements,
-        resources.sigverify_scheduler_queue_region.file_size_bytes
-    );
-    println!(
-        "scheduler->worker queues: count={}, capacity_elements={}, file_size={}",
-        resources.scheduler_to_worker_queues.count,
-        resources.scheduler_to_worker_queues.capacity_elements,
-        resources.scheduler_to_worker_queues.file_size_bytes
-    );
-    println!(
-        "worker->scheduler queues: count={}, capacity_elements={}, file_size={}",
-        resources.worker_to_scheduler_queues.count,
-        resources.worker_to_scheduler_queues.capacity_elements,
-        resources.worker_to_scheduler_queues.file_size_bytes
-    );
 }
 
 fn build_process_args(config: &Config, binary_selection: &BinarySelection) -> ProcessArgs {
@@ -341,27 +350,14 @@ fn shutdown_and_join_workers(
     Ok(())
 }
 
-fn should_break_after_generation(
-    outcome: MonitorOutcome,
-    shutdown_requested: &Arc<AtomicBool>,
-) -> bool {
-    match outcome {
-        MonitorOutcome::Shutdown => true,
-        MonitorOutcome::Restart { .. } => {
-            if shutdown_requested.load(Ordering::Relaxed) {
-                return true;
-            }
-            println!("restarting generation with fresh config and memory regions");
-            false
-        }
-    }
-}
-
 fn update_binary_selection_from_outcome(
     binary_selection: &mut BinarySelection,
     outcome: &MonitorOutcome,
 ) {
-    let MonitorOutcome::Restart { crashed_processes } = outcome else {
+    let MonitorOutcome::Restart {
+        crashed_processes, ..
+    } = outcome
+    else {
         return;
     };
 
@@ -373,6 +369,20 @@ fn update_binary_selection_from_outcome(
             _ => {}
         }
     }
+}
+
+fn restart_cause_text(cause: RestartCause) -> &'static str {
+    match cause {
+        RestartCause::Sigusr1 => "sigusr1",
+        RestartCause::ChildExit => "child_exit",
+    }
+}
+
+fn crashed_processes_text(crashed_processes: &[&'static str]) -> String {
+    if crashed_processes.is_empty() {
+        return "none".to_string();
+    }
+    crashed_processes.join(",")
 }
 
 fn selected_launch_config<'a>(
@@ -448,12 +458,6 @@ fn spawn_internal_workers(
                 unsafe { SpscProducer::<WorkerToSchdulerMessage>::join(&worker_to_scheduler_file) }
                     .expect("internal worker failed to join worker_to_scheduler queue");
 
-            println!(
-                "internal worker started: index={}, scheduler_to_worker_fd={}, worker_to_scheduler_fd={}",
-                worker_index,
-                scheduler_to_worker_file.as_raw_fd(),
-                worker_to_scheduler_file.as_raw_fd()
-            );
             while !shutdown.load(Ordering::Relaxed) {
                 scheduler_to_worker.sync();
                 let mut consumed_any = false;
@@ -501,7 +505,6 @@ fn spawn_internal_workers(
                     std::hint::spin_loop();
                 }
             }
-            println!("internal worker shutting down: index={}", worker_index);
         });
 
         workers.push(InternalWorker {

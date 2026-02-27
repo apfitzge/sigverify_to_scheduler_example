@@ -222,11 +222,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sent_messages = Arc::new(AtomicU64::new(0));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    println!(
-        "ingress started: num_threads={}, cadence_interval_ns={}",
-        runtime_config.num_threads, runtime_config.cadence_interval_ns
-    );
-
     let mut handles: Vec<JoinHandle<Result<(), String>>> =
         Vec::with_capacity(runtime_config.num_threads);
     for _ in 0..runtime_config.num_threads {
@@ -261,7 +256,5 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err(err.into());
         }
     }
-    println!("ingress shutting down");
-
     Ok(())
 }
