@@ -1,0 +1,2 @@
+cadence_interval_ns = 1000000
+num_threads = 2

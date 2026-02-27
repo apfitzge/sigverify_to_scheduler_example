@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let now = Instant::now();
         if now >= next_stats_print {
             println!(
-                "sigverify stats/sec: passed_txs={}, rejected_txs={}",
+                "[SIGVERIFY] passed_txs_per_sec={}, rejected_txs_per_sec={}",
                 passed_txs_per_sec, rejected_txs_per_sec
             );
             passed_txs_per_sec = 0;

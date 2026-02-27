@@ -2,13 +2,15 @@ use clap::Parser;
 use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
 use shaq::mpmc::Producer as MpmcProducer;
+use serde::Deserialize;
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
@@ -18,7 +20,32 @@ struct Args {
     uds_path: PathBuf,
 
     #[arg(long)]
-    _config: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct IngressRuntimeConfig {
+    #[serde(default = "default_cadence_interval_ns")]
+    cadence_interval_ns: u64,
+    #[serde(default = "default_num_threads")]
+    num_threads: usize,
+}
+
+fn default_cadence_interval_ns() -> u64 {
+    1_000_000
+}
+
+fn default_num_threads() -> usize {
+    1
+}
+
+impl Default for IngressRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            cadence_interval_ns: default_cadence_interval_ns(),
+            num_threads: default_num_threads(),
+        }
+    }
 }
 
 fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
@@ -86,43 +113,53 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn load_runtime_config(config_path: Option<&PathBuf>) -> Result<IngressRuntimeConfig, Box<dyn Error>> {
+    let Some(path) = config_path else {
+        return Ok(IngressRuntimeConfig::default());
+    };
+
+    let contents = std::fs::read_to_string(path)?;
+    let config: IngressRuntimeConfig = toml::from_str(&contents)?;
+    if config.num_threads == 0 {
+        return Err("num_threads must be greater than zero".into());
+    }
+    if config.cadence_interval_ns == 0 {
+        return Err("cadence_interval_ns must be greater than zero".into());
+    }
+    Ok(config)
+}
+
+fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+fn run_ingress_thread(
+    allocator_fd: OwnedFd,
+    queue_fd: OwnedFd,
+    cadence_interval_ns: u64,
+    sent_messages: Arc<AtomicU64>,
+    shutdown_requested: Arc<AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     const PACKET_SIZE: u32 = 4096;
     const BATCH_SIZE: usize = 64;
-    const TICK: Duration = Duration::from_micros(1000);
+    let tick = Duration::from_nanos(cadence_interval_ns);
 
-    let args = Args::parse();
-
-    let stream = connect_uds(&args.uds_path)?;
-    let fds = recv_fds(stream.as_raw_fd())?;
-
-    let mut fds_iter = fds.into_iter();
-    let allocator_file = File::from(fds_iter.next().ok_or("missing allocator fd")?);
-    let queue_file = File::from(fds_iter.next().ok_or("missing ingress queue fd")?);
-
+    let allocator_file = File::from(allocator_fd);
+    let queue_file = File::from(queue_fd);
     let allocator = Allocator::join(&allocator_file)?;
     let queue = unsafe { MpmcProducer::<IngressSigverifyMessage>::join(&queue_file)? };
 
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
-
-    println!("ingress started");
-    let mut next_tick = Instant::now() + TICK;
-    let mut next_maintenance = Instant::now() + Duration::from_secs(1);
+    let mut next_tick = Instant::now() + tick;
     let mut fill_value: u8 = 0;
     let mut allocated_ptrs = Vec::with_capacity(BATCH_SIZE);
     let mut messages = Vec::with_capacity(BATCH_SIZE);
+
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
-
-        let now = Instant::now();
-        if now >= next_maintenance {
-            println!(
-                "ingress allocator outstanding_allocation_bytes={}",
-                allocator.outstanding_allocation_bytes()
-            );
-            next_maintenance = now + Duration::from_secs(1);
-        }
 
         while Instant::now() < next_tick {
             std::hint::spin_loop();
@@ -151,21 +188,77 @@ fn main() -> Result<(), Box<dyn Error>> {
             allocated_ptrs.push(ptr);
         }
 
-        if !messages.is_empty() {
-            if !queue.try_write_slice(&messages) {
-                // Queue had insufficient capacity for this batch; free all new allocations.
-                for &ptr in &allocated_ptrs {
-                    unsafe { allocator.free(ptr) };
-                }
+        if !messages.is_empty() && !queue.try_write_slice(&messages) {
+            for &ptr in &allocated_ptrs {
+                unsafe { allocator.free(ptr) };
             }
+        } else if !messages.is_empty() {
+            sent_messages.fetch_add(messages.len() as u64, Ordering::Relaxed);
         }
 
-        // Keep a steady cadence; if we lag behind, do not "catch up" with burst loops.
         let now = Instant::now();
         if now >= next_tick {
-            next_tick = now + TICK;
+            next_tick = now + tick;
         } else {
-            next_tick += TICK;
+            next_tick += tick;
+        }
+    }
+
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = Args::parse();
+    let runtime_config = load_runtime_config(args.config.as_ref())?;
+
+    let stream = connect_uds(&args.uds_path)?;
+    let fds = recv_fds(stream.as_raw_fd())?;
+
+    let mut fds_iter = fds.into_iter();
+    let allocator_fd = fds_iter.next().ok_or("missing allocator fd")?;
+    let queue_fd = fds_iter.next().ok_or("missing ingress queue fd")?;
+
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let sent_messages = Arc::new(AtomicU64::new(0));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
+
+    println!(
+        "ingress started: num_threads={}, cadence_interval_ns={}",
+        runtime_config.num_threads, runtime_config.cadence_interval_ns
+    );
+
+    let mut handles: Vec<JoinHandle<Result<(), String>>> =
+        Vec::with_capacity(runtime_config.num_threads);
+    for _ in 0..runtime_config.num_threads {
+        let worker_shutdown = Arc::clone(&shutdown_requested);
+        let worker_sent_messages = Arc::clone(&sent_messages);
+        let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
+        let thread_queue_fd = dup_fd(queue_fd.as_raw_fd())?;
+        let cadence_interval_ns = runtime_config.cadence_interval_ns;
+        handles.push(std::thread::spawn(move || {
+            run_ingress_thread(
+                thread_allocator_fd,
+                thread_queue_fd,
+                cadence_interval_ns,
+                worker_sent_messages,
+                worker_shutdown,
+            )
+            .map_err(|err| err.to_string())
+        }));
+    }
+
+    while !shutdown_requested.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+        let per_sec = sent_messages.swap(0, Ordering::Relaxed);
+        println!("[INGRESS] sent_messages_per_sec={}", per_sec);
+    }
+
+    for handle in handles {
+        let thread_result = handle
+            .join()
+            .map_err(|_| "ingress worker thread panicked".to_string())?;
+        if let Err(err) = thread_result {
+            return Err(err.into());
         }
     }
     println!("ingress shutting down");

@@ -160,8 +160,10 @@ dependencies = [
  "ingress_sigverify_types",
  "libc",
  "rts-alloc",
+ "serde",
  "shaq",
  "signal-hook",
+ "toml",
 ]
 
 [[package]]

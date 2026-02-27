@@ -240,7 +240,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let now = Instant::now();
         if now >= next_stats {
             println!(
-                "scheduler stats/sec: packets_seen={}, packets_sent={}, batches_sent={}, batches_received_back={}, outstanding_allocation_bytes={}",
+                "[SCHEDULER] packets_seen_per_sec={}, packets_sent_per_sec={}, batches_sent_per_sec={}, batches_received_back_per_sec={}, outstanding_allocation_bytes={}",
                 packets_seen_per_sec,
                 packets_sent_per_sec,
                 batches_sent_per_sec,

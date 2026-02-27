@@ -5,7 +5,7 @@ allocator_size = 32212254720
 [ingress]
 capture_stdio = true
 output_queue_size = 1048576
-core_affinity_mask = "0x1"
+core_affinity_mask = "0x3"
 
 [ingress.primary]
 binary = "./target/release/ingress"
@@ -14,7 +14,7 @@ config_path = "./example_ingress_config.toml"
 [sigverify]
 capture_stdio = true
 output_queue_size = 1048576
-core_affinity_mask = "0x2"
+core_affinity_mask = "0x4"
 
 [sigverify.primary]
 binary = "./target/release/sigverify"
@@ -24,7 +24,7 @@ config_path = "./example_sigverify_config.toml"
 capture_stdio = true
 output_queue_size = 4096
 response_queue_size = 4096
-core_affinity_mask = "0x4"
+core_affinity_mask = "0x8"
 
 [scheduler.primary]
 binary = "./target/release/scheduler"
