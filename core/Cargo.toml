@@ -6,3 +6,5 @@ edition = "2024"
 [dependencies]
 shaq = { workspace = true }
 rts-alloc = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
