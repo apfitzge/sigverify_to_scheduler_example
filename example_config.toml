@@ -12,7 +12,7 @@ binary = "./target/release/ingress"
 config_path = "./example_ingress_config.toml"
 
 [sigverify]
-capture_stdio = true
+capture_stdio = false
 output_queue_size = 1048576
 core_affinity_mask = "0xC"
 
@@ -21,7 +21,7 @@ binary = "./target/release/sigverify"
 config_path = "./example_sigverify_config.toml"
 
 [scheduler]
-capture_stdio = true
+capture_stdio = false
 output_queue_size = 4096
 response_queue_size = 4096
 core_affinity_mask = "0x10"
