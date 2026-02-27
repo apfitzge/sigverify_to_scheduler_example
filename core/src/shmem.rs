@@ -155,7 +155,7 @@ fn create_spsc_queue_set<T>(
     config_field_name: &'static str,
 ) -> Result<SchedulerWorkerQueueSet<T>, Box<dyn Error>> {
     if queue_count == 0 {
-        return Err("scheduler.num_workers must be greater than zero".into());
+        return Err("workers.num_workers must be greater than zero".into());
     }
 
     let capacity_elements = normalize_queue_capacity(requested_elements, config_field_name)?;

@@ -1,4 +1,7 @@
-use crate::process::{MonitorOutcome, monitor_processes, posix_spawn_process};
+use crate::process::{
+    MonitorOutcome, apply_current_thread_affinity_mask, apply_process_affinity_mask,
+    monitor_processes, posix_spawn_process,
+};
 use crate::shmem::{
     AllocatorRegion, IngressSigverifyQueueRegion, SchedulerWorkerQueueSet,
     SigverifySchedulerQueueRegion,
@@ -23,6 +26,8 @@ struct Config {
     sigverify: SigverifyConfig,
     #[serde(alias = "scheduelr")]
     scheduler: SchedulerConfig,
+    #[serde(default)]
+    workers: WorkersConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +35,8 @@ struct IngressConfig {
     primary: ProcessLaunchConfig,
     #[serde(default)]
     fallback: Option<ProcessLaunchConfig>,
+    #[serde(default)]
+    core_affinity_mask: Option<String>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
     output_queue_size: usize,
@@ -40,6 +47,8 @@ struct SigverifyConfig {
     primary: ProcessLaunchConfig,
     #[serde(default)]
     fallback: Option<ProcessLaunchConfig>,
+    #[serde(default)]
+    core_affinity_mask: Option<String>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
     output_queue_size: usize,
@@ -50,11 +59,19 @@ struct SchedulerConfig {
     primary: ProcessLaunchConfig,
     #[serde(default)]
     fallback: Option<ProcessLaunchConfig>,
+    #[serde(default)]
+    core_affinity_mask: Option<String>,
     #[serde(default = "default_capture_stdio")]
     capture_stdio: bool,
-    num_workers: usize,
     output_queue_size: usize,
     response_queue_size: usize,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WorkersConfig {
+    num_workers: usize,
+    #[serde(default)]
+    core_affinity_mask: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,9 +149,10 @@ fn run_generation(
 
     let worker_shutdown = Arc::new(AtomicBool::new(false));
     let internal_workers = spawn_internal_workers(
-        config.scheduler.num_workers,
+        config.workers.num_workers,
         &scheduler_to_worker_queue_fds,
         &worker_to_scheduler_queue_fds,
+        config.workers.core_affinity_mask.as_deref(),
         Arc::clone(&worker_shutdown),
     )?;
 
@@ -173,12 +191,12 @@ fn create_generation_resources(config: &Config) -> Result<GenerationResources, B
         )?,
         scheduler_to_worker_queues:
             SchedulerWorkerQueueSet::<SchedulerToWorkerMessage>::create_scheduler_to_worker(
-                config.scheduler.num_workers,
+                config.workers.num_workers,
                 config.scheduler.output_queue_size,
             )?,
         worker_to_scheduler_queues:
             SchedulerWorkerQueueSet::<WorkerToSchdulerMessage>::create_worker_to_scheduler(
-                config.scheduler.num_workers,
+                config.workers.num_workers,
                 config.scheduler.response_queue_size,
             )?,
     })
@@ -233,7 +251,7 @@ fn build_process_args(config: &Config, binary_selection: &BinarySelection) -> Pr
         scheduler: build_args(
             &config.uds_path,
             scheduler_launch.config_path.as_ref(),
-            Some(config.scheduler.num_workers),
+            Some(config.workers.num_workers),
         ),
     }
 }
@@ -272,26 +290,37 @@ fn spawn_processes(
         binary_selection.scheduler_use_fallback,
     );
 
-    Ok(vec![
-        posix_spawn_process(
-            "ingress",
-            &ingress_launch.binary,
-            &process_args.ingress,
-            config.ingress.capture_stdio,
-        )?,
-        posix_spawn_process(
-            "sigverify",
-            &sigverify_launch.binary,
-            &process_args.sigverify,
-            config.sigverify.capture_stdio,
-        )?,
-        posix_spawn_process(
-            "scheduler",
-            &scheduler_launch.binary,
-            &process_args.scheduler,
-            config.scheduler.capture_stdio,
-        )?,
-    ])
+    let ingress = posix_spawn_process(
+        "ingress",
+        &ingress_launch.binary,
+        &process_args.ingress,
+        config.ingress.capture_stdio,
+    )?;
+    if let Some(mask) = config.ingress.core_affinity_mask.as_deref() {
+        apply_process_affinity_mask(ingress.pid, mask)?;
+    }
+
+    let sigverify = posix_spawn_process(
+        "sigverify",
+        &sigverify_launch.binary,
+        &process_args.sigverify,
+        config.sigverify.capture_stdio,
+    )?;
+    if let Some(mask) = config.sigverify.core_affinity_mask.as_deref() {
+        apply_process_affinity_mask(sigverify.pid, mask)?;
+    }
+
+    let scheduler = posix_spawn_process(
+        "scheduler",
+        &scheduler_launch.binary,
+        &process_args.scheduler,
+        config.scheduler.capture_stdio,
+    )?;
+    if let Some(mask) = config.scheduler.core_affinity_mask.as_deref() {
+        apply_process_affinity_mask(scheduler.pid, mask)?;
+    }
+
+    Ok(vec![ingress, sigverify, scheduler])
 }
 
 fn shutdown_and_join_workers(
@@ -377,6 +406,7 @@ fn spawn_internal_workers(
     num_workers: usize,
     scheduler_to_worker_queue_fds: &[RawFd],
     worker_to_scheduler_queue_fds: &[RawFd],
+    worker_core_affinity_mask: Option<&str>,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<Vec<InternalWorker>, Box<dyn Error>> {
     if scheduler_to_worker_queue_fds.len() != num_workers {
@@ -390,9 +420,19 @@ fn spawn_internal_workers(
     for worker_index in 0..num_workers {
         let scheduler_to_worker_fd = dup_fd(scheduler_to_worker_queue_fds[worker_index])?;
         let worker_to_scheduler_fd = dup_fd(worker_to_scheduler_queue_fds[worker_index])?;
+        let affinity_mask = worker_core_affinity_mask.map(str::to_string);
         let shutdown = Arc::clone(&shutdown_requested);
 
         let handle = std::thread::spawn(move || {
+            if let Some(mask) = affinity_mask.as_deref() {
+                if let Err(err) = apply_current_thread_affinity_mask(mask) {
+                    eprintln!(
+                        "failed to apply worker affinity: index={}, mask={}, error={}",
+                        worker_index, mask, err
+                    );
+                }
+            }
+
             let scheduler_to_worker_file = File::from(scheduler_to_worker_fd);
             let worker_to_scheduler_file = File::from(worker_to_scheduler_fd);
             let mut scheduler_to_worker =

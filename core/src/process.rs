@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+const AFFINITY_SET_BYTES: usize = 128;
+const AFFINITY_MAX_BITS: usize = AFFINITY_SET_BYTES * 8;
+
 unsafe extern "C" {
     static mut environ: *mut *mut c_char;
 }
@@ -149,6 +152,25 @@ pub fn refresh_process_exit(process: &mut TrackedProcess) -> Result<(), Box<dyn 
         return Ok(());
     }
     Err(err.into())
+}
+
+pub fn apply_process_affinity_mask(pid: libc::pid_t, mask: &str) -> Result<(), Box<dyn Error>> {
+    let set = parse_affinity_mask(mask)?;
+    let rc = unsafe {
+        libc::sched_setaffinity(
+            pid,
+            AFFINITY_SET_BYTES,
+            set.as_ptr().cast::<libc::cpu_set_t>(),
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub fn apply_current_thread_affinity_mask(mask: &str) -> Result<(), Box<dyn Error>> {
+    apply_process_affinity_mask(0, mask)
 }
 
 pub fn monitor_processes(
@@ -358,6 +380,95 @@ fn any_process_exited(processes: &[TrackedProcess]) -> bool {
     processes
         .iter()
         .any(|p| matches!(p.status, ProcessStatus::Exited(_)))
+}
+
+fn parse_affinity_mask(mask: &str) -> Result<[u8; AFFINITY_SET_BYTES], Box<dyn Error>> {
+    let trimmed = mask.trim();
+    if trimmed.is_empty() {
+        return Err("core_affinity_mask must not be empty".into());
+    }
+
+    let mut set = [0u8; AFFINITY_SET_BYTES];
+    if trimmed.contains(',') || trimmed.contains('-') {
+        parse_cpu_list_mask(trimmed, &mut set)?;
+    } else {
+        parse_numeric_mask(trimmed, &mut set)?;
+    }
+    Ok(set)
+}
+
+fn parse_cpu_list_mask(mask: &str, set: &mut [u8; AFFINITY_SET_BYTES]) -> Result<(), Box<dyn Error>> {
+    for part in mask.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = token.split_once('-') {
+            let start: usize = start.trim().parse()?;
+            let end: usize = end.trim().parse()?;
+            if end < start {
+                return Err(format!("invalid cpu range in core_affinity_mask: {token}").into());
+            }
+            for cpu in start..=end {
+                set_cpu_bit(set, cpu)?;
+            }
+        } else {
+            let cpu: usize = token.parse()?;
+            set_cpu_bit(set, cpu)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_numeric_mask(mask: &str, set: &mut [u8; AFFINITY_SET_BYTES]) -> Result<(), Box<dyn Error>> {
+    if let Some(hex) = mask.strip_prefix("0x").or_else(|| mask.strip_prefix("0X")) {
+        parse_hex_mask(hex, set)
+    } else if mask.bytes().all(|b| b.is_ascii_digit()) {
+        let value: u128 = mask.parse()?;
+        for bit in 0..128 {
+            if ((value >> bit) & 1) != 0 {
+                set_cpu_bit(set, bit)?;
+            }
+        }
+        Ok(())
+    } else {
+        parse_hex_mask(mask, set)
+    }
+}
+
+fn parse_hex_mask(hex: &str, set: &mut [u8; AFFINITY_SET_BYTES]) -> Result<(), Box<dyn Error>> {
+    if hex.is_empty() {
+        return Err("hex core_affinity_mask must not be empty".into());
+    }
+
+    let mut bit_base = 0usize;
+    for ch in hex.chars().rev() {
+        let nibble = ch
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex digit in core_affinity_mask: {ch}"))?;
+        for nibble_bit in 0..4 {
+            if ((nibble >> nibble_bit) & 1) != 0 {
+                set_cpu_bit(set, bit_base + nibble_bit as usize)?;
+            }
+        }
+        bit_base += 4;
+    }
+    Ok(())
+}
+
+fn set_cpu_bit(set: &mut [u8; AFFINITY_SET_BYTES], cpu: usize) -> Result<(), Box<dyn Error>> {
+    if cpu >= AFFINITY_MAX_BITS {
+        return Err(format!(
+            "core_affinity_mask cpu index {} exceeds max supported {}",
+            cpu,
+            AFFINITY_MAX_BITS - 1
+        )
+        .into());
+    }
+    let byte_index = cpu / 8;
+    let bit_index = cpu % 8;
+    set[byte_index] |= 1u8 << bit_index;
+    Ok(())
 }
 
 fn exited_process_names(processes: &[TrackedProcess]) -> Vec<&'static str> {
