@@ -63,12 +63,11 @@ struct SigverifyConfig {
 
 #[derive(Debug, Deserialize)]
 struct SchedulerConfig {
-    #[serde(rename = "binary")]
-    _binary: String,
-    #[serde(default, rename = "config_path")]
-    _config_path: Option<PathBuf>,
-    #[serde(default = "default_capture_stdio", rename = "capture_stdio")]
-    _capture_stdio: bool,
+    binary: String,
+    #[serde(default)]
+    config_path: Option<PathBuf>,
+    #[serde(default = "default_capture_stdio")]
+    capture_stdio: bool,
     num_workers: usize,
     output_queue_size: usize,
     response_queue_size: usize,
@@ -101,8 +100,20 @@ struct SchedulerWorkerQueueSet<T> {
 }
 
 struct SpscQueueRegion<T> {
-    _file: File,
+    file: File,
     _producer: SpscProducer<T>,
+}
+
+impl<T> SpscQueueRegion<T> {
+    fn fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
+impl<T> SchedulerWorkerQueueSet<T> {
+    fn fds(&self) -> Vec<RawFd> {
+        self._queues.iter().map(SpscQueueRegion::fd).collect()
+    }
 }
 
 struct TrackedProcess {
@@ -271,7 +282,7 @@ fn create_spsc_queue_set<T>(
         let file = create_memfd(&memfd_name)?;
         let producer = unsafe { SpscProducer::<T>::create(&file, file_size_bytes)? };
         queues.push(SpscQueueRegion {
-            _file: file,
+            file,
             _producer: producer,
         });
     }
@@ -577,6 +588,8 @@ fn dispatch_initial_fds(
     allocator_fd: RawFd,
     ingress_queue_fd: RawFd,
     sigverify_scheduler_queue_fd: RawFd,
+    scheduler_to_worker_queue_fds: &[RawFd],
+    worker_to_scheduler_queue_fds: &[RawFd],
 ) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let timeout = Duration::from_secs(10);
@@ -602,12 +615,27 @@ fn dispatch_initial_fds(
                     continue;
                 };
 
-                let fds: &[RawFd] = match process.name {
-                    "ingress" => &[allocator_fd, ingress_queue_fd],
-                    "sigverify" => &[allocator_fd, ingress_queue_fd, sigverify_scheduler_queue_fd],
+                match process.name {
+                    "ingress" => {
+                        send_fds(stream.as_raw_fd(), &[allocator_fd, ingress_queue_fd])?;
+                    }
+                    "sigverify" => {
+                        send_fds(
+                            stream.as_raw_fd(),
+                            &[allocator_fd, ingress_queue_fd, sigverify_scheduler_queue_fd],
+                        )?;
+                    }
+                    "scheduler" => {
+                        let mut fds = Vec::with_capacity(
+                            1 + scheduler_to_worker_queue_fds.len() + worker_to_scheduler_queue_fds.len(),
+                        );
+                        fds.push(sigverify_scheduler_queue_fd);
+                        fds.extend_from_slice(scheduler_to_worker_queue_fds);
+                        fds.extend_from_slice(worker_to_scheduler_queue_fds);
+                        send_fds(stream.as_raw_fd(), &fds)?;
+                    }
                     _ => continue,
-                };
-                send_fds(stream.as_raw_fd(), fds)?;
+                }
                 process.fds_sent = true;
                 println!("sent fds to {}: pid={}", process.name, process.pid);
             }
@@ -784,6 +812,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         sigverify_args.push(config_path.to_string_lossy().into_owned());
     }
 
+    let mut scheduler_args = vec![
+        "--uds-path".to_string(),
+        config.uds_path.to_string_lossy().into_owned(),
+        "--num-workers".to_string(),
+        config.scheduler.num_workers.to_string(),
+    ];
+    if let Some(config_path) = &config.scheduler.config_path {
+        scheduler_args.push("--config".to_string());
+        scheduler_args.push(config_path.to_string_lossy().into_owned());
+    }
+
+    let scheduler_to_worker_queue_fds = scheduler_to_worker_queues.fds();
+    let worker_to_scheduler_queue_fds = worker_to_scheduler_queues.fds();
+
     let mut processes = vec![
         posix_spawn_process(
             "ingress",
@@ -797,6 +839,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             &sigverify_args,
             config.sigverify.capture_stdio,
         )?,
+        posix_spawn_process(
+            "scheduler",
+            &config.scheduler.binary,
+            &scheduler_args,
+            config.scheduler.capture_stdio,
+        )?,
     ];
 
     dispatch_initial_fds(
@@ -805,6 +853,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         allocator_region.file.as_raw_fd(),
         ingress_sigverify_queue_region.file.as_raw_fd(),
         sigverify_scheduler_queue_region.file.as_raw_fd(),
+        &scheduler_to_worker_queue_fds,
+        &worker_to_scheduler_queue_fds,
     )?;
 
     monitor_processes(shutdown_requested, &mut processes)?;

@@ -20,9 +20,9 @@ config_path = "./example_sigverify_config.toml"
 output_queue_size = 1048576
 
 [scheduler]
-binary = "scheduler"
+binary = "./target/debug/scheduler"
 capture_stdio = true
-# config_path = "./example_scheduler_config.toml"
+config_path = "./example_scheduler_config.toml"
 # Number of scheduler<->worker queue pairs.
 num_workers = 4
 # scheduler -> worker queue size in elements.
