@@ -62,163 +62,218 @@ struct InternalWorker {
     handle: JoinHandle<()>,
 }
 
+struct GenerationResources {
+    uds_listener: UdsListenerGuard,
+    allocator_region: AllocatorRegion,
+    ingress_sigverify_queue_region: IngressSigverifyQueueRegion,
+    sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion,
+    scheduler_to_worker_queues: SchedulerWorkerQueueSet<SchedulerToWorkerMessage>,
+    worker_to_scheduler_queues: SchedulerWorkerQueueSet<WorkerToSchdulerMessage>,
+}
+
+struct ProcessArgs {
+    ingress: Vec<String>,
+    sigverify: Vec<String>,
+    scheduler: Vec<String>,
+}
+
 pub fn run_orchestration_loop(
     config_path: &Path,
     shutdown_requested: Arc<AtomicBool>,
     restart_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
-    loop {
-        if shutdown_requested.load(Ordering::Relaxed) {
-            break;
-        }
+    while !shutdown_requested.load(Ordering::Relaxed) {
         restart_requested.store(false, Ordering::Relaxed);
 
         let config = load_config(config_path)?;
-        let worker_shutdown = Arc::new(AtomicBool::new(false));
-
-        let outcome = {
-            let uds_listener = UdsListenerGuard::bind(&config.uds_path)?;
-
-            let allocator_region = AllocatorRegion::create(config.allocator_size)?;
-            let ingress_sigverify_queue_region =
-                IngressSigverifyQueueRegion::create(config.ingress.output_queue_size)?;
-            let sigverify_scheduler_queue_region =
-                SigverifySchedulerQueueRegion::create(config.sigverify.output_queue_size)?;
-            let scheduler_to_worker_queues =
-                SchedulerWorkerQueueSet::<SchedulerToWorkerMessage>::create_scheduler_to_worker(
-                    config.scheduler.num_workers,
-                    config.scheduler.output_queue_size,
-                )?;
-            let worker_to_scheduler_queues =
-                SchedulerWorkerQueueSet::<WorkerToSchdulerMessage>::create_worker_to_scheduler(
-                    config.scheduler.num_workers,
-                    config.scheduler.response_queue_size,
-                )?;
-
-            println!("allocator: file_size={}", config.allocator_size);
-            println!(
-                "ingress->sigverify queue: capacity_elements={}, file_size={}",
-                ingress_sigverify_queue_region.capacity_elements,
-                ingress_sigverify_queue_region.file_size_bytes
-            );
-            println!(
-                "sigverify->scheduler queue: capacity_elements={}, file_size={}",
-                sigverify_scheduler_queue_region.capacity_elements,
-                sigverify_scheduler_queue_region.file_size_bytes
-            );
-            println!(
-                "scheduler->worker queues: count={}, capacity_elements={}, file_size={}",
-                scheduler_to_worker_queues.count,
-                scheduler_to_worker_queues.capacity_elements,
-                scheduler_to_worker_queues.file_size_bytes
-            );
-            println!(
-                "worker->scheduler queues: count={}, capacity_elements={}, file_size={}",
-                worker_to_scheduler_queues.count,
-                worker_to_scheduler_queues.capacity_elements,
-                worker_to_scheduler_queues.file_size_bytes
-            );
-
-            let mut ingress_args = vec![
-                "--uds-path".to_string(),
-                config.uds_path.to_string_lossy().into_owned(),
-            ];
-            if let Some(config_path) = &config.ingress.config_path {
-                ingress_args.push("--config".to_string());
-                ingress_args.push(config_path.to_string_lossy().into_owned());
-            }
-
-            let mut sigverify_args = vec![
-                "--uds-path".to_string(),
-                config.uds_path.to_string_lossy().into_owned(),
-            ];
-            if let Some(config_path) = &config.sigverify.config_path {
-                sigverify_args.push("--config".to_string());
-                sigverify_args.push(config_path.to_string_lossy().into_owned());
-            }
-
-            let mut scheduler_args = vec![
-                "--uds-path".to_string(),
-                config.uds_path.to_string_lossy().into_owned(),
-                "--num-workers".to_string(),
-                config.scheduler.num_workers.to_string(),
-            ];
-            if let Some(config_path) = &config.scheduler.config_path {
-                scheduler_args.push("--config".to_string());
-                scheduler_args.push(config_path.to_string_lossy().into_owned());
-            }
-
-            let scheduler_to_worker_queue_fds = scheduler_to_worker_queues.fds();
-            let worker_to_scheduler_queue_fds = worker_to_scheduler_queues.fds();
-            let internal_workers = spawn_internal_workers(
-                config.scheduler.num_workers,
-                &scheduler_to_worker_queue_fds,
-                &worker_to_scheduler_queue_fds,
-                Arc::clone(&worker_shutdown),
-            )?;
-
-            let mut processes = vec![
-                posix_spawn_process(
-                    "ingress",
-                    &config.ingress.binary,
-                    &ingress_args,
-                    config.ingress.capture_stdio,
-                )?,
-                posix_spawn_process(
-                    "sigverify",
-                    &config.sigverify.binary,
-                    &sigverify_args,
-                    config.sigverify.capture_stdio,
-                )?,
-                posix_spawn_process(
-                    "scheduler",
-                    &config.scheduler.binary,
-                    &scheduler_args,
-                    config.scheduler.capture_stdio,
-                )?,
-            ];
-
-            let generation_result = (|| -> Result<MonitorOutcome, Box<dyn Error>> {
-                dispatch_initial_fds(
-                    uds_listener.listener(),
-                    &mut processes,
-                    allocator_region.file.as_raw_fd(),
-                    ingress_sigverify_queue_region.file.as_raw_fd(),
-                    sigverify_scheduler_queue_region.file.as_raw_fd(),
-                    &scheduler_to_worker_queue_fds,
-                    &worker_to_scheduler_queue_fds,
-                )?;
-
-                monitor_processes(
-                    Arc::clone(&shutdown_requested),
-                    Arc::clone(&restart_requested),
-                    &mut processes,
-                )
-            })();
-
-            worker_shutdown.store(true, Ordering::Relaxed);
-            for worker in internal_workers {
-                worker
-                    .handle
-                    .join()
-                    .map_err(|_| "internal worker thread panicked")?;
-            }
-
-            generation_result?
-        };
-
-        match outcome {
-            MonitorOutcome::Shutdown => break,
-            MonitorOutcome::Restart => {
-                if shutdown_requested.load(Ordering::Relaxed) {
-                    break;
-                }
-                println!("restarting generation with fresh config and memory regions");
-            }
+        let outcome = run_generation(&config, &shutdown_requested, &restart_requested)?;
+        if should_break_after_generation(outcome, &shutdown_requested) {
+            break;
         }
     }
 
     Ok(())
+}
+
+fn run_generation(
+    config: &Config,
+    shutdown_requested: &Arc<AtomicBool>,
+    restart_requested: &Arc<AtomicBool>,
+) -> Result<MonitorOutcome, Box<dyn Error>> {
+    let resources = create_generation_resources(config)?;
+    log_region_sizes(config, &resources);
+
+    let process_args = build_process_args(config);
+    let scheduler_to_worker_queue_fds = resources.scheduler_to_worker_queues.fds();
+    let worker_to_scheduler_queue_fds = resources.worker_to_scheduler_queues.fds();
+
+    let worker_shutdown = Arc::new(AtomicBool::new(false));
+    let internal_workers = spawn_internal_workers(
+        config.scheduler.num_workers,
+        &scheduler_to_worker_queue_fds,
+        &worker_to_scheduler_queue_fds,
+        Arc::clone(&worker_shutdown),
+    )?;
+
+    let outcome = (|| -> Result<MonitorOutcome, Box<dyn Error>> {
+        let mut processes = spawn_processes(config, &process_args)?;
+        dispatch_initial_fds(
+            resources.uds_listener.listener(),
+            &mut processes,
+            resources.allocator_region.file.as_raw_fd(),
+            resources.ingress_sigverify_queue_region.file.as_raw_fd(),
+            resources.sigverify_scheduler_queue_region.file.as_raw_fd(),
+            &scheduler_to_worker_queue_fds,
+            &worker_to_scheduler_queue_fds,
+        )?;
+
+        monitor_processes(
+            Arc::clone(shutdown_requested),
+            Arc::clone(restart_requested),
+            &mut processes,
+        )
+    })();
+
+    shutdown_and_join_workers(worker_shutdown, internal_workers)?;
+    outcome
+}
+
+fn create_generation_resources(config: &Config) -> Result<GenerationResources, Box<dyn Error>> {
+    Ok(GenerationResources {
+        uds_listener: UdsListenerGuard::bind(&config.uds_path)?,
+        allocator_region: AllocatorRegion::create(config.allocator_size)?,
+        ingress_sigverify_queue_region: IngressSigverifyQueueRegion::create(
+            config.ingress.output_queue_size,
+        )?,
+        sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion::create(
+            config.sigverify.output_queue_size,
+        )?,
+        scheduler_to_worker_queues:
+            SchedulerWorkerQueueSet::<SchedulerToWorkerMessage>::create_scheduler_to_worker(
+                config.scheduler.num_workers,
+                config.scheduler.output_queue_size,
+            )?,
+        worker_to_scheduler_queues:
+            SchedulerWorkerQueueSet::<WorkerToSchdulerMessage>::create_worker_to_scheduler(
+                config.scheduler.num_workers,
+                config.scheduler.response_queue_size,
+            )?,
+    })
+}
+
+fn log_region_sizes(config: &Config, resources: &GenerationResources) {
+    println!("allocator: file_size={}", config.allocator_size);
+    println!(
+        "ingress->sigverify queue: capacity_elements={}, file_size={}",
+        resources.ingress_sigverify_queue_region.capacity_elements,
+        resources.ingress_sigverify_queue_region.file_size_bytes
+    );
+    println!(
+        "sigverify->scheduler queue: capacity_elements={}, file_size={}",
+        resources.sigverify_scheduler_queue_region.capacity_elements,
+        resources.sigverify_scheduler_queue_region.file_size_bytes
+    );
+    println!(
+        "scheduler->worker queues: count={}, capacity_elements={}, file_size={}",
+        resources.scheduler_to_worker_queues.count,
+        resources.scheduler_to_worker_queues.capacity_elements,
+        resources.scheduler_to_worker_queues.file_size_bytes
+    );
+    println!(
+        "worker->scheduler queues: count={}, capacity_elements={}, file_size={}",
+        resources.worker_to_scheduler_queues.count,
+        resources.worker_to_scheduler_queues.capacity_elements,
+        resources.worker_to_scheduler_queues.file_size_bytes
+    );
+}
+
+fn build_process_args(config: &Config) -> ProcessArgs {
+    ProcessArgs {
+        ingress: build_args(
+            &config.uds_path,
+            config.ingress.config_path.as_ref(),
+            None,
+        ),
+        sigverify: build_args(
+            &config.uds_path,
+            config.sigverify.config_path.as_ref(),
+            None,
+        ),
+        scheduler: build_args(
+            &config.uds_path,
+            config.scheduler.config_path.as_ref(),
+            Some(config.scheduler.num_workers),
+        ),
+    }
+}
+
+fn build_args(uds_path: &Path, config_path: Option<&PathBuf>, num_workers: Option<usize>) -> Vec<String> {
+    let mut args = vec!["--uds-path".to_string(), uds_path.to_string_lossy().into_owned()];
+    if let Some(num_workers) = num_workers {
+        args.push("--num-workers".to_string());
+        args.push(num_workers.to_string());
+    }
+    if let Some(config_path) = config_path {
+        args.push("--config".to_string());
+        args.push(config_path.to_string_lossy().into_owned());
+    }
+    args
+}
+
+fn spawn_processes(
+    config: &Config,
+    process_args: &ProcessArgs,
+) -> Result<Vec<crate::process::TrackedProcess>, Box<dyn Error>> {
+    Ok(vec![
+        posix_spawn_process(
+            "ingress",
+            &config.ingress.binary,
+            &process_args.ingress,
+            config.ingress.capture_stdio,
+        )?,
+        posix_spawn_process(
+            "sigverify",
+            &config.sigverify.binary,
+            &process_args.sigverify,
+            config.sigverify.capture_stdio,
+        )?,
+        posix_spawn_process(
+            "scheduler",
+            &config.scheduler.binary,
+            &process_args.scheduler,
+            config.scheduler.capture_stdio,
+        )?,
+    ])
+}
+
+fn shutdown_and_join_workers(
+    worker_shutdown: Arc<AtomicBool>,
+    internal_workers: Vec<InternalWorker>,
+) -> Result<(), Box<dyn Error>> {
+    worker_shutdown.store(true, Ordering::Relaxed);
+    for worker in internal_workers {
+        worker
+            .handle
+            .join()
+            .map_err(|_| "internal worker thread panicked")?;
+    }
+    Ok(())
+}
+
+fn should_break_after_generation(
+    outcome: MonitorOutcome,
+    shutdown_requested: &Arc<AtomicBool>,
+) -> bool {
+    match outcome {
+        MonitorOutcome::Shutdown => true,
+        MonitorOutcome::Restart => {
+            if shutdown_requested.load(Ordering::Relaxed) {
+                return true;
+            }
+            println!("restarting generation with fresh config and memory regions");
+            false
+        }
+    }
 }
 
 fn load_config(path: &Path) -> Result<Config, Box<dyn Error>> {
