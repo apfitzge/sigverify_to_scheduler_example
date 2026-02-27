@@ -2,15 +2,17 @@ use clap::Parser;
 use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::FreeOnlyAllocator;
 use shaq::mpmc::{Consumer as MpmcConsumer, Producer as MpmcProducer};
+use serde::Deserialize;
 use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(name = "sigverify")]
@@ -19,7 +21,25 @@ struct Args {
     uds_path: PathBuf,
 
     #[arg(long)]
-    _config: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct SigverifyRuntimeConfig {
+    #[serde(default = "default_num_threads")]
+    num_threads: usize,
+}
+
+fn default_num_threads() -> usize {
+    2
+}
+
+impl Default for SigverifyRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            num_threads: default_num_threads(),
+        }
+    }
 }
 
 fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
@@ -87,51 +107,53 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn load_runtime_config(config_path: Option<&PathBuf>) -> Result<SigverifyRuntimeConfig, Box<dyn Error>> {
+    let Some(path) = config_path else {
+        return Ok(SigverifyRuntimeConfig::default());
+    };
+
+    let contents = std::fs::read_to_string(path)?;
+    let config: SigverifyRuntimeConfig = toml::from_str(&contents)?;
+    if config.num_threads == 0 {
+        return Err("num_threads must be greater than zero".into());
+    }
+    Ok(config)
+}
+
+fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+fn run_sigverify_thread(
+    allocator_fd: OwnedFd,
+    ingress_queue_fd: OwnedFd,
+    scheduler_queue_fd: OwnedFd,
+    passed_txs: Arc<AtomicU64>,
+    rejected_txs: Arc<AtomicU64>,
+    shutdown_requested: Arc<AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     const BATCH_SIZE: usize = 8;
 
-    let args = Args::parse();
-
-    let stream = connect_uds(&args.uds_path)?;
-    let fds = recv_fds(stream.as_raw_fd())?;
-
-    let mut fds_iter = fds.into_iter();
-    let allocator_file = File::from(fds_iter.next().ok_or("missing allocator fd")?);
-    let ingress_queue_file = File::from(fds_iter.next().ok_or("missing ingress queue fd")?);
-    let scheduler_queue_file =
-        File::from(fds_iter.next().ok_or("missing sigverify->scheduler queue fd")?);
+    let allocator_file = File::from(allocator_fd);
+    let ingress_queue_file = File::from(ingress_queue_fd);
+    let scheduler_queue_file = File::from(scheduler_queue_fd);
 
     let allocator = FreeOnlyAllocator::join(&allocator_file)?;
     let ingress_queue = unsafe { MpmcConsumer::<IngressSigverifyMessage>::join(&ingress_queue_file)? };
     let scheduler_queue =
         unsafe { MpmcProducer::<SigverifySchedulerMessage>::join(&scheduler_queue_file)? };
 
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
-
-    println!("sigverify started");
     let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
     let mut pending_write = Vec::with_capacity(BATCH_SIZE);
-    let mut passed_txs_per_sec: u64 = 0;
-    let mut rejected_txs_per_sec: u64 = 0;
-    let mut next_stats_print = Instant::now() + Duration::from_secs(1);
     let mut did_work = false;
     while !shutdown_requested.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= next_stats_print {
-            println!(
-                "[SIGVERIFY] passed_txs_per_sec={}, rejected_txs_per_sec={}",
-                passed_txs_per_sec, rejected_txs_per_sec
-            );
-            passed_txs_per_sec = 0;
-            rejected_txs_per_sec = 0;
-            next_stats_print = now + Duration::from_secs(1);
-        }
-
-        // First, flush any pending scheduler writes from previous iteration.
         if !pending_write.is_empty() {
             if scheduler_queue.try_write_slice(&pending_write) {
-                passed_txs_per_sec += pending_write.len() as u64;
+                passed_txs.fetch_add(pending_write.len() as u64, Ordering::Relaxed);
                 pending_write.clear();
                 did_work = true;
             } else if !shutdown_requested.load(Ordering::Relaxed) {
@@ -148,7 +170,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                 if first_byte > 200 {
                     unsafe { allocator.free_offset(message.packet_offset as usize) };
-                    rejected_txs_per_sec += 1;
+                    rejected_txs.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
 
@@ -163,7 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if !outgoing_batch.is_empty() {
             if scheduler_queue.try_write_slice(&outgoing_batch) {
-                passed_txs_per_sec += outgoing_batch.len() as u64;
+                passed_txs.fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
                 did_work = true;
             } else {
                 pending_write.clear();
@@ -183,6 +205,75 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::hint::spin_loop();
         }
         did_work = false;
+    }
+
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = Args::parse();
+    let runtime_config = load_runtime_config(args.config.as_ref())?;
+
+    let stream = connect_uds(&args.uds_path)?;
+    let fds = recv_fds(stream.as_raw_fd())?;
+
+    let mut fds_iter = fds.into_iter();
+    let allocator_fd = fds_iter.next().ok_or("missing allocator fd")?;
+    let ingress_queue_fd = fds_iter.next().ok_or("missing ingress queue fd")?;
+    let scheduler_queue_fd = fds_iter
+        .next()
+        .ok_or("missing sigverify->scheduler queue fd")?;
+
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let passed_txs = Arc::new(AtomicU64::new(0));
+    let rejected_txs = Arc::new(AtomicU64::new(0));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
+
+    println!(
+        "sigverify started: num_threads={}",
+        runtime_config.num_threads
+    );
+    let mut handles: Vec<JoinHandle<Result<(), String>>> =
+        Vec::with_capacity(runtime_config.num_threads);
+    for _ in 0..runtime_config.num_threads {
+        let worker_shutdown = Arc::clone(&shutdown_requested);
+        let worker_passed_txs = Arc::clone(&passed_txs);
+        let worker_rejected_txs = Arc::clone(&rejected_txs);
+        let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
+        let thread_ingress_queue_fd = dup_fd(ingress_queue_fd.as_raw_fd())?;
+        let thread_scheduler_queue_fd = dup_fd(scheduler_queue_fd.as_raw_fd())?;
+
+        handles.push(std::thread::spawn(move || {
+            run_sigverify_thread(
+                thread_allocator_fd,
+                thread_ingress_queue_fd,
+                thread_scheduler_queue_fd,
+                worker_passed_txs,
+                worker_rejected_txs,
+                worker_shutdown,
+            )
+            .map_err(|err| err.to_string())
+        }));
+    }
+
+    while !shutdown_requested.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+        let passed = passed_txs.swap(0, Ordering::Relaxed);
+        let rejected = rejected_txs.swap(0, Ordering::Relaxed);
+        let total = passed.saturating_add(rejected);
+        println!(
+            "[SIGVERIFY] total_txs_per_sec={}, passed_txs_per_sec={}, rejected_txs_per_sec={}",
+            total, passed, rejected
+        );
+    }
+
+    for handle in handles {
+        let thread_result = handle
+            .join()
+            .map_err(|_| "sigverify worker thread panicked".to_string())?;
+        if let Err(err) = thread_result {
+            return Err(err.into());
+        }
     }
     println!("sigverify shutting down");
 

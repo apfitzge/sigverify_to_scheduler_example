@@ -314,9 +314,11 @@ dependencies = [
  "ingress_sigverify_types",
  "libc",
  "rts-alloc",
+ "serde",
  "shaq",
  "signal-hook",
  "sigverify_scheduler_types",
+ "toml",
 ]
 
 [[package]]
