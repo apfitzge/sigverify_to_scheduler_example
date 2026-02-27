@@ -130,7 +130,7 @@ struct TrackedProcess {
     fds_sent: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcessStatus {
     Running,
     Exited(i32),
@@ -733,6 +733,8 @@ fn monitor_processes(
     let mut shutdown_started = false;
     let mut force_kill_sent = false;
     let mut shutdown_deadline = Instant::now();
+    let mut last_statuses: Vec<Option<ProcessStatus>> = vec![None; processes.len()];
+    let mut next_periodic_status_print = Instant::now();
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
 
     let result = (|| -> Result<(), Box<dyn Error>> {
@@ -778,13 +780,23 @@ fn monitor_processes(
                 refresh_process_exit(process)?;
             }
 
-            for process in processes.iter() {
-                println!(
-                    "process status: name={}, pid={}, status={}",
-                    process.name,
-                    process.pid,
-                    process_status_text(process)
-                );
+            let now = Instant::now();
+            let should_print_periodic = !shutdown_started && now >= next_periodic_status_print;
+            if should_print_periodic {
+                next_periodic_status_print = now + Duration::from_secs(1);
+            }
+
+            for (index, process) in processes.iter().enumerate() {
+                let status_changed = !matches!(last_statuses[index], Some(prev) if prev == process.status);
+                if status_changed || should_print_periodic {
+                    println!(
+                        "process status: name={}, pid={}, status={}",
+                        process.name,
+                        process.pid,
+                        process_status_text(process)
+                    );
+                    last_statuses[index] = Some(process.status);
+                }
             }
 
             if all_processes_exited(processes) {
