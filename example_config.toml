@@ -1,7 +1,7 @@
 uds_path = "/tmp/sigverify_orchestrator.sock"
 
 # Global allocator shared-memory size in bytes.
-allocator_size = 67108864
+allocator_size = 32212254720
 
 [ingress]
 # Binary path or name (resolved via PATH if not an absolute/relative path).

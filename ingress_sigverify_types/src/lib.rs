@@ -1,6 +1,7 @@
 //! Shared types for ingress -> sigverify communication.
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct IngressSigverifyMessage {
     /// See [`tpu_message_flags`] for details.
     pub flags: u8,

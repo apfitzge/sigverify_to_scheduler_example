@@ -1,11 +1,15 @@
 use clap::Parser;
+use ingress_sigverify_types::IngressSigverifyMessage;
+use rts_alloc::Allocator;
+use shaq::mpmc::Producer as MpmcProducer;
 use std::error::Error;
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(name = "ingress")]
@@ -83,22 +87,86 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    const PACKET_SIZE: u32 = 4096;
+    const BATCH_SIZE: usize = 64;
+    const TICK: Duration = Duration::from_micros(1000);
+
     let args = Args::parse();
 
     let stream = connect_uds(&args.uds_path)?;
     let fds = recv_fds(stream.as_raw_fd())?;
-    println!(
-        "ingress received shared fds: allocator_fd={}, ingress_queue_fd={}",
-        fds[0].as_raw_fd(),
-        fds[1].as_raw_fd()
-    );
+
+    let mut fds_iter = fds.into_iter();
+    let allocator_file = File::from(fds_iter.next().ok_or("missing allocator fd")?);
+    let queue_file = File::from(fds_iter.next().ok_or("missing ingress queue fd")?);
+
+    let allocator = Allocator::join(&allocator_file)?;
+    let queue = unsafe { MpmcProducer::<IngressSigverifyMessage>::join(&queue_file)? };
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
     println!("ingress started");
+    let mut next_tick = Instant::now() + TICK;
+    let mut next_maintenance = Instant::now() + Duration::from_secs(1);
+    let mut fill_value: u8 = 0;
+    let mut allocated_ptrs = Vec::with_capacity(BATCH_SIZE);
+    let mut messages = Vec::with_capacity(BATCH_SIZE);
     while !shutdown_requested.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(200));
+        allocator.clean_remote_free_lists();
+
+        let now = Instant::now();
+        if now >= next_maintenance {
+            println!(
+                "ingress allocator outstanding_allocation_bytes={}",
+                allocator.outstanding_allocation_bytes()
+            );
+            next_maintenance = now + Duration::from_secs(1);
+        }
+
+        while Instant::now() < next_tick {
+            std::hint::spin_loop();
+        }
+
+        allocated_ptrs.clear();
+        messages.clear();
+        for _ in 0..BATCH_SIZE {
+            let Some(ptr) = allocator.allocate(PACKET_SIZE) else {
+                allocator.clean_remote_free_lists();
+                break;
+            };
+
+            unsafe {
+                ptr.as_ptr().write_bytes(fill_value, PACKET_SIZE as usize);
+            }
+            fill_value = fill_value.wrapping_add(1);
+            let offset = unsafe { allocator.offset(ptr) };
+
+            messages.push(IngressSigverifyMessage {
+                flags: 0,
+                src_addr: [0u8; 16],
+                packet_offset: offset as u64,
+                packet_length: PACKET_SIZE as u16,
+            });
+            allocated_ptrs.push(ptr);
+        }
+
+        if !messages.is_empty() {
+            if !queue.try_write_slice(&messages) {
+                // Queue had insufficient capacity for this batch; free all new allocations.
+                for &ptr in &allocated_ptrs {
+                    unsafe { allocator.free(ptr) };
+                }
+            }
+        }
+
+        // Keep a steady cadence; if we lag behind, do not "catch up" with burst loops.
+        let now = Instant::now();
+        if now >= next_tick {
+            next_tick = now + TICK;
+        } else {
+            next_tick += TICK;
+        }
     }
     println!("ingress shutting down");
 

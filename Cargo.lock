@@ -157,6 +157,7 @@ name = "ingress"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "ingress_sigverify_types",
  "libc",
  "rts-alloc",
  "shaq",
