@@ -1,18 +1,23 @@
+use affinity::{get_allowed_cpu_ids, pin_current_thread_to_cpu, select_worker_cpu_ids};
 use clap::Parser;
+use ed25519_dalek::{Signature, VerifyingKey};
 use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::FreeOnlyAllocator;
-use shaq::mpmc::{Consumer as MpmcConsumer, Producer as MpmcProducer};
 use serde::Deserialize;
+use shaq::mpmc::{Consumer as MpmcConsumer, Producer as MpmcProducer};
 use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+const FROM_OFFSET: usize = 42;
+const SIGNATURE_SIZE: usize = 64;
 
 #[derive(Debug, Parser)]
 #[command(name = "sigverify")]
@@ -49,7 +54,8 @@ fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
         iov_len: payload.len(),
     };
 
-    let control_len = unsafe { libc::CMSG_SPACE((3 * std::mem::size_of::<RawFd>()) as u32) as usize };
+    let control_len =
+        unsafe { libc::CMSG_SPACE((3 * std::mem::size_of::<RawFd>()) as u32) as usize };
     let mut control = vec![0u8; control_len];
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -71,8 +77,8 @@ fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let cmsg_payload_len = ((*cmsg).cmsg_len as usize)
-                    .saturating_sub(libc::CMSG_LEN(0) as usize);
+                let cmsg_payload_len =
+                    ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let num_fds = cmsg_payload_len / std::mem::size_of::<RawFd>();
                 let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 for i in 0..num_fds {
@@ -107,7 +113,9 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
     }
 }
 
-fn load_runtime_config(config_path: Option<&PathBuf>) -> Result<SigverifyRuntimeConfig, Box<dyn Error>> {
+fn load_runtime_config(
+    config_path: Option<&PathBuf>,
+) -> Result<SigverifyRuntimeConfig, Box<dyn Error>> {
     let Some(path) = config_path else {
         return Ok(SigverifyRuntimeConfig::default());
     };
@@ -128,7 +136,34 @@ fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
     Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
+fn verify_packet_signature(packet_bytes: &[u8]) -> bool {
+    if packet_bytes.len() < SIGNATURE_SIZE {
+        return false;
+    }
+    let signature_offset = packet_bytes.len() - SIGNATURE_SIZE;
+    if FROM_OFFSET + 32 > signature_offset {
+        return false;
+    }
+
+    let pubkey_bytes: &[u8; 32] =
+        unsafe { &*(packet_bytes.as_ptr().add(FROM_OFFSET).cast::<[u8; 32]>()) };
+    let verifying_key = match VerifyingKey::from_bytes(pubkey_bytes) {
+        Ok(key) => key,
+        Err(_) => return false,
+    };
+
+    let mut signature_bytes = [0u8; SIGNATURE_SIZE];
+    signature_bytes.copy_from_slice(&packet_bytes[signature_offset..]);
+    let signature = Signature::from_bytes(&signature_bytes);
+
+    let message_bytes = &packet_bytes[..signature_offset];
+    verifying_key
+        .verify_strict(message_bytes, &signature)
+        .is_ok()
+}
+
 fn run_sigverify_thread(
+    worker_cpu_id: usize,
     allocator_fd: OwnedFd,
     ingress_queue_fd: OwnedFd,
     scheduler_queue_fd: OwnedFd,
@@ -136,19 +171,28 @@ fn run_sigverify_thread(
     rejected_txs: Arc<AtomicU64>,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
-    const BATCH_SIZE: usize = 8;
+    const BATCH_SIZE: usize = 64;
+    const EMPTY_INGRESS_MESSAGE: IngressSigverifyMessage = IngressSigverifyMessage {
+        flags: 0,
+        src_addr: [0u8; 16],
+        packet_offset: 0,
+        packet_length: 0,
+    };
+    pin_current_thread_to_cpu(worker_cpu_id)?;
 
     let allocator_file = File::from(allocator_fd);
     let ingress_queue_file = File::from(ingress_queue_fd);
     let scheduler_queue_file = File::from(scheduler_queue_fd);
 
     let allocator = FreeOnlyAllocator::join(&allocator_file)?;
-    let ingress_queue = unsafe { MpmcConsumer::<IngressSigverifyMessage>::join(&ingress_queue_file)? };
+    let ingress_queue =
+        unsafe { MpmcConsumer::<IngressSigverifyMessage>::join(&ingress_queue_file)? };
     let scheduler_queue =
         unsafe { MpmcProducer::<SigverifySchedulerMessage>::join(&scheduler_queue_file)? };
 
     let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
     let mut pending_write = Vec::with_capacity(BATCH_SIZE);
+    let mut ingress_batch = [EMPTY_INGRESS_MESSAGE; BATCH_SIZE];
     let mut did_work = false;
     while !shutdown_requested.load(Ordering::Relaxed) {
         if !pending_write.is_empty() {
@@ -163,24 +207,36 @@ fn run_sigverify_thread(
         }
 
         outgoing_batch.clear();
-        if let Some(batch_iter) = ingress_queue.try_read_batch(BATCH_SIZE) {
-            for message in batch_iter {
-                let packet_ptr = unsafe { allocator.ptr_from_offset(message.packet_offset as usize) };
-                let first_byte = unsafe { *packet_ptr.as_ptr() };
-
-                if first_byte > 200 {
-                    unsafe { allocator.free_offset(message.packet_offset as usize) };
-                    rejected_txs.fetch_add(1, Ordering::Relaxed);
-                    continue;
+        let ingress_batch_len = {
+            let mut copied = 0usize;
+            if let Some(batch_iter) = ingress_queue.try_read_batch(BATCH_SIZE) {
+                for message in batch_iter {
+                    ingress_batch[copied] = message;
+                    copied += 1;
                 }
-
-                outgoing_batch.push(SigverifySchedulerMessage {
-                    flags: message.flags,
-                    src_addr: message.src_addr,
-                    packet_offset: message.packet_offset,
-                    packet_length: message.packet_length,
-                });
             }
+            copied
+        };
+
+        for message in &ingress_batch[..ingress_batch_len] {
+            let packet_ptr = unsafe { allocator.ptr_from_offset(message.packet_offset as usize) };
+            let packet_len = message.packet_length as usize;
+            let packet_bytes =
+                unsafe { std::slice::from_raw_parts(packet_ptr.as_ptr(), packet_len) };
+            let verified = verify_packet_signature(packet_bytes);
+
+            if !verified {
+                unsafe { allocator.free_offset(message.packet_offset as usize) };
+                rejected_txs.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            outgoing_batch.push(SigverifySchedulerMessage {
+                flags: message.flags,
+                src_addr: message.src_addr,
+                packet_offset: message.packet_offset,
+                packet_length: message.packet_length,
+            });
         }
 
         if !outgoing_batch.is_empty() {
@@ -213,6 +269,8 @@ fn run_sigverify_thread(
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let runtime_config = load_runtime_config(args.config.as_ref())?;
+    let allowed_cpu_ids = get_allowed_cpu_ids()?;
+    let worker_cpu_ids = select_worker_cpu_ids(runtime_config.num_threads, &allowed_cpu_ids)?;
 
     let stream = connect_uds(&args.uds_path)?;
     let fds = recv_fds(stream.as_raw_fd())?;
@@ -231,16 +289,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut handles: Vec<JoinHandle<Result<(), String>>> =
         Vec::with_capacity(runtime_config.num_threads);
-    for _ in 0..runtime_config.num_threads {
+    for thread_index in 0..runtime_config.num_threads {
         let worker_shutdown = Arc::clone(&shutdown_requested);
         let worker_passed_txs = Arc::clone(&passed_txs);
         let worker_rejected_txs = Arc::clone(&rejected_txs);
         let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
         let thread_ingress_queue_fd = dup_fd(ingress_queue_fd.as_raw_fd())?;
         let thread_scheduler_queue_fd = dup_fd(scheduler_queue_fd.as_raw_fd())?;
+        let worker_cpu_id = worker_cpu_ids[thread_index];
 
         handles.push(std::thread::spawn(move || {
             run_sigverify_thread(
+                worker_cpu_id,
                 thread_allocator_fd,
                 thread_ingress_queue_fd,
                 thread_scheduler_queue_fd,

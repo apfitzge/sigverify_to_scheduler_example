@@ -4,6 +4,7 @@ members = [
     "scheduler",
     "sigverify",
     "ingress",
+    "affinity",
     "ingress_sigverify_types",
     "sigverify_scheduler_types",
     "scheduler_worker_types",
@@ -21,7 +22,8 @@ libc = "0.2"
 ingress_sigverify_types = { path = "ingress_sigverify_types" }
 sigverify_scheduler_types = { path = "sigverify_scheduler_types" }
 scheduler_worker_types = { path = "scheduler_worker_types" }
-solana-transaction = { version = "4.0.0", features = ["wincode"] }
+affinity = { path = "affinity" }
+solana-transaction = { version = "4.0.0", features = ["wincode", "verify"] }
 solana-message = "4.0.0"
 solana-keypair = "3.1.0"
 solana-address = "2.2.0"
@@ -29,3 +31,4 @@ solana-hash = "4.1.0"
 solana-system-interface = "3.0.0"
 solana-instruction = "3.2.0"
 wincode = "0.4.5"
+ed25519-dalek = "2.2.0"

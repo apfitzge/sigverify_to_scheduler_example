@@ -20,3 +20,4 @@ solana-hash = { workspace = true }
 solana-system-interface = { workspace = true }
 solana-instruction = { workspace = true }
 wincode = { workspace = true }
+affinity = { workspace = true }

@@ -1,3 +1,4 @@
+use affinity::{get_allowed_cpu_ids, pin_current_thread_to_cpu, select_worker_cpu_ids};
 use clap::Parser;
 use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
@@ -161,16 +162,19 @@ fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
 
 fn run_ingress_thread(
     thread_index: usize,
+    worker_cpu_id: usize,
     allocator_fd: OwnedFd,
     queue_fd: OwnedFd,
     cadence_interval_ns: u64,
     keypair_pool_size: usize,
     sent_messages: Arc<AtomicU64>,
+    dropped_messages: Arc<AtomicU64>,
     outstanding_allocations_by_thread: Arc<Vec<AtomicU64>>,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     const BATCH_SIZE: usize = 64;
     let tick = Duration::from_nanos(cadence_interval_ns);
+    pin_current_thread_to_cpu(worker_cpu_id)?;
 
     let allocator_file = File::from(allocator_fd);
     let queue_file = File::from(queue_fd);
@@ -241,6 +245,7 @@ fn run_ingress_thread(
             for &ptr in &allocated_ptrs {
                 unsafe { allocator.free(ptr) };
             }
+            dropped_messages.fetch_add(messages.len() as u64, Ordering::Relaxed);
         } else if !messages.is_empty() {
             sent_messages.fetch_add(messages.len() as u64, Ordering::Relaxed);
         }
@@ -360,6 +365,8 @@ mod tests {
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let runtime_config = load_runtime_config(args.config.as_ref())?;
+    let allowed_cpu_ids = get_allowed_cpu_ids()?;
+    let worker_cpu_ids = select_worker_cpu_ids(runtime_config.num_threads, &allowed_cpu_ids)?;
 
     let stream = connect_uds(&args.uds_path)?;
     let fds = recv_fds(stream.as_raw_fd())?;
@@ -370,6 +377,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let sent_messages = Arc::new(AtomicU64::new(0));
+    let dropped_messages = Arc::new(AtomicU64::new(0));
     let outstanding_allocations_by_thread = Arc::new(
         (0..runtime_config.num_threads)
             .map(|_| AtomicU64::new(0))
@@ -382,19 +390,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     for thread_index in 0..runtime_config.num_threads {
         let worker_shutdown = Arc::clone(&shutdown_requested);
         let worker_sent_messages = Arc::clone(&sent_messages);
+        let worker_dropped_messages = Arc::clone(&dropped_messages);
         let worker_outstanding_allocations = Arc::clone(&outstanding_allocations_by_thread);
         let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
         let thread_queue_fd = dup_fd(queue_fd.as_raw_fd())?;
         let cadence_interval_ns = runtime_config.cadence_interval_ns;
         let keypair_pool_size = runtime_config.keypair_pool_size;
+        let worker_cpu_id = worker_cpu_ids[thread_index];
         handles.push(std::thread::spawn(move || {
             run_ingress_thread(
                 thread_index,
+                worker_cpu_id,
                 thread_allocator_fd,
                 thread_queue_fd,
                 cadence_interval_ns,
                 keypair_pool_size,
                 worker_sent_messages,
+                worker_dropped_messages,
                 worker_outstanding_allocations,
                 worker_shutdown,
             )
@@ -404,14 +416,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
-        let per_sec = sent_messages.swap(0, Ordering::Relaxed);
+        let sent_per_sec = sent_messages.swap(0, Ordering::Relaxed);
+        let dropped_per_sec = dropped_messages.swap(0, Ordering::Relaxed);
         let outstanding_allocations_bytes: u64 = outstanding_allocations_by_thread
             .iter()
             .map(|v| v.load(Ordering::Relaxed))
             .sum();
         println!(
-            "[INGRESS] sent_messages_per_sec={}, outstanding_allocation_bytes={}",
-            per_sec, outstanding_allocations_bytes
+            "[INGRESS] sent_messages_per_sec={}, dropped_messages_per_sec={}, outstanding_allocation_bytes={}",
+            sent_per_sec, dropped_per_sec, outstanding_allocations_bytes
         );
     }
 
