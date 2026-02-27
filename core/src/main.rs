@@ -9,7 +9,7 @@ use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
 use std::ffi::{CString, c_char};
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -114,6 +115,11 @@ impl<T> SchedulerWorkerQueueSet<T> {
     fn fds(&self) -> Vec<RawFd> {
         self._queues.iter().map(SpscQueueRegion::fd).collect()
     }
+}
+
+struct InternalWorker {
+    _index: usize,
+    handle: JoinHandle<()>,
 }
 
 struct TrackedProcess {
@@ -582,6 +588,56 @@ fn send_fds(stream_fd: RawFd, fds: &[RawFd]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(duped) };
+    Ok(owned)
+}
+
+fn spawn_internal_workers(
+    num_workers: usize,
+    scheduler_to_worker_queue_fds: &[RawFd],
+    worker_to_scheduler_queue_fds: &[RawFd],
+    shutdown_requested: Arc<AtomicBool>,
+) -> Result<Vec<InternalWorker>, Box<dyn Error>> {
+    if scheduler_to_worker_queue_fds.len() != num_workers {
+        return Err("scheduler->worker queue fd count does not match num_workers".into());
+    }
+    if worker_to_scheduler_queue_fds.len() != num_workers {
+        return Err("worker->scheduler queue fd count does not match num_workers".into());
+    }
+
+    let mut workers = Vec::with_capacity(num_workers);
+    for worker_index in 0..num_workers {
+        let scheduler_to_worker_fd = dup_fd(scheduler_to_worker_queue_fds[worker_index])?;
+        let worker_to_scheduler_fd = dup_fd(worker_to_scheduler_queue_fds[worker_index])?;
+        let shutdown = Arc::clone(&shutdown_requested);
+
+        let handle = std::thread::spawn(move || {
+            println!(
+                "internal worker started: index={}, scheduler_to_worker_fd={}, worker_to_scheduler_fd={}",
+                worker_index,
+                scheduler_to_worker_fd.as_raw_fd(),
+                worker_to_scheduler_fd.as_raw_fd()
+            );
+            while !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            println!("internal worker shutting down: index={}", worker_index);
+        });
+
+        workers.push(InternalWorker {
+            _index: worker_index,
+            handle,
+        });
+    }
+
+    Ok(workers)
+}
+
 fn dispatch_initial_fds(
     listener: &UnixListener,
     processes: &mut [TrackedProcess],
@@ -825,6 +881,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let scheduler_to_worker_queue_fds = scheduler_to_worker_queues.fds();
     let worker_to_scheduler_queue_fds = worker_to_scheduler_queues.fds();
+    let internal_workers = spawn_internal_workers(
+        config.scheduler.num_workers,
+        &scheduler_to_worker_queue_fds,
+        &worker_to_scheduler_queue_fds,
+        Arc::clone(&shutdown_requested),
+    )?;
 
     let mut processes = vec![
         posix_spawn_process(
@@ -857,6 +919,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         &worker_to_scheduler_queue_fds,
     )?;
 
-    monitor_processes(shutdown_requested, &mut processes)?;
+    monitor_processes(Arc::clone(&shutdown_requested), &mut processes)?;
+
+    // Ensure internal workers exit when orchestration loop ends.
+    shutdown_requested.store(true, Ordering::Relaxed);
+    for worker in internal_workers {
+        worker
+            .handle
+            .join()
+            .map_err(|_| "internal worker thread panicked")?;
+    }
     Ok(())
 }
