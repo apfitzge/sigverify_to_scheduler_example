@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
 struct Config {
@@ -72,6 +73,8 @@ struct WorkersConfig {
     num_workers: usize,
     #[serde(default)]
     core_affinity_mask: Option<String>,
+    #[serde(default)]
+    worker_delay_ns: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +156,7 @@ fn run_generation(
         &scheduler_to_worker_queue_fds,
         &worker_to_scheduler_queue_fds,
         config.workers.core_affinity_mask.as_deref(),
+        config.workers.worker_delay_ns,
         Arc::clone(&worker_shutdown),
     )?;
 
@@ -407,6 +411,7 @@ fn spawn_internal_workers(
     scheduler_to_worker_queue_fds: &[RawFd],
     worker_to_scheduler_queue_fds: &[RawFd],
     worker_core_affinity_mask: Option<&str>,
+    worker_delay_ns: u64,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<Vec<InternalWorker>, Box<dyn Error>> {
     if scheduler_to_worker_queue_fds.len() != num_workers {
@@ -421,6 +426,7 @@ fn spawn_internal_workers(
         let scheduler_to_worker_fd = dup_fd(scheduler_to_worker_queue_fds[worker_index])?;
         let worker_to_scheduler_fd = dup_fd(worker_to_scheduler_queue_fds[worker_index])?;
         let affinity_mask = worker_core_affinity_mask.map(str::to_string);
+        let response_delay_ns = worker_delay_ns;
         let shutdown = Arc::clone(&shutdown_requested);
 
         let handle = std::thread::spawn(move || {
@@ -455,6 +461,13 @@ fn spawn_internal_workers(
                 while let Some(message_ref) = scheduler_to_worker.try_read() {
                     let message = *message_ref;
                     consumed_any = true;
+
+                    if response_delay_ns > 0 {
+                        let delay_start = Instant::now();
+                        while delay_start.elapsed().as_nanos() < response_delay_ns as u128 {
+                            std::hint::spin_loop();
+                        }
+                    }
 
                     let mut response = WorkerToSchdulerMessage {
                         num_transactions: message.num_transactions,
