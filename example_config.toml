@@ -3,7 +3,7 @@ allocator_size = 67108864
 
 [ingress]
 # Binary path or name (resolved via PATH if not an absolute/relative path).
-binary = "ingress"
+binary = "./target/debug/ingress"
 # Queue size in elements (rounded up to next power-of-two).
 output_queue_size = 1048576
 

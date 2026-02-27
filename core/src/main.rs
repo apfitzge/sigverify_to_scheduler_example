@@ -7,11 +7,19 @@ use shaq::mpmc::{minimum_file_size as mpmc_minimum_file_size, Producer as MpmcPr
 use shaq::spsc::{minimum_file_size as spsc_minimum_file_size, Producer as SpscProducer};
 use sigverify_scheduler_types::SigverifySchedulerMessage;
 use std::error::Error;
-use std::ffi::CString;
+use std::ffi::{c_char, CString};
 use std::fs::File;
-use std::os::fd::FromRawFd;
-use std::path::Path;
-use std::path::PathBuf;
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+unsafe extern "C" {
+    static mut environ: *mut *mut c_char;
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "core")]
@@ -39,13 +47,15 @@ struct IngressConfig {
 
 #[derive(Debug, Deserialize)]
 struct SigverifyConfig {
-    binary: String,
+    #[serde(rename = "binary")]
+    _binary: String,
     output_queue_size: usize,
 }
 
 #[derive(Debug, Deserialize)]
 struct SchedulerConfig {
-    binary: String,
+    #[serde(rename = "binary")]
+    _binary: String,
     num_workers: usize,
     output_queue_size: usize,
     response_queue_size: usize,
@@ -80,6 +90,27 @@ struct SchedulerWorkerQueueSet<T> {
 struct SpscQueueRegion<T> {
     _file: File,
     _producer: SpscProducer<T>,
+}
+
+struct TrackedProcess {
+    name: &'static str,
+    pid: libc::pid_t,
+    pidfd: RawFd,
+    status: ProcessStatus,
+}
+
+#[derive(Clone, Copy)]
+enum ProcessStatus {
+    Running,
+    Exited(i32),
+}
+
+impl Drop for TrackedProcess {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.pidfd);
+        }
+    }
 }
 
 impl AllocatorRegion {
@@ -240,6 +271,236 @@ fn create_memfd(name: &str) -> Result<File, Box<dyn Error>> {
     Ok(file)
 }
 
+fn resolve_binary_path(binary: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let candidate = Path::new(binary);
+    if binary.contains('/') {
+        if !candidate.exists() {
+            return Err(format!("binary path does not exist: {binary}").into());
+        }
+        return Ok(candidate.to_path_buf());
+    }
+
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Err(format!("PATH is not set; cannot resolve binary name: {binary}").into());
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let path = dir.join(binary);
+        if !path.exists() {
+            continue;
+        }
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o111 != 0 {
+            return Ok(path);
+        }
+    }
+
+    Err(format!("binary not found in PATH: {binary}").into())
+}
+
+fn posix_spawn_process(name: &'static str, binary: &str) -> Result<TrackedProcess, Box<dyn Error>> {
+    let binary_path = resolve_binary_path(binary)?;
+    let c_path = CString::new(binary_path.to_string_lossy().as_bytes())?;
+    let mut pid: libc::pid_t = 0;
+    let mut argv: [*mut c_char; 2] = [c_path.as_ptr() as *mut c_char, ptr::null_mut()];
+    let rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            c_path.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            argv.as_mut_ptr(),
+            environ,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc).into());
+    }
+
+    let pidfd = pidfd_open(pid)?;
+    println!("spawned {}: pid={}", name, pid);
+    Ok(TrackedProcess {
+        name,
+        pid,
+        pidfd,
+        status: ProcessStatus::Running,
+    })
+}
+
+fn pidfd_open(pid: libc::pid_t) -> Result<RawFd, Box<dyn Error>> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(fd)
+}
+
+fn pidfd_send_signal(pidfd: RawFd, signal: libc::c_int) -> Result<(), Box<dyn Error>> {
+    let rc = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd, signal, 0, 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(err.into())
+}
+
+fn refresh_process_exit(process: &mut TrackedProcess) -> Result<(), Box<dyn Error>> {
+    if matches!(process.status, ProcessStatus::Exited(_)) {
+        return Ok(());
+    }
+
+    let mut wait_status: libc::c_int = 0;
+    let rc = unsafe { libc::waitpid(process.pid, &mut wait_status, libc::WNOHANG) };
+    if rc == process.pid {
+        process.status = ProcessStatus::Exited(wait_status);
+        return Ok(());
+    }
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ECHILD) {
+        return Ok(());
+    }
+    Err(err.into())
+}
+
+fn format_wait_status(wait_status: i32) -> String {
+    if libc::WIFEXITED(wait_status) {
+        return format!("code={}", libc::WEXITSTATUS(wait_status));
+    }
+    if libc::WIFSIGNALED(wait_status) {
+        return format!("signal={}", libc::WTERMSIG(wait_status));
+    }
+    "unknown".to_string()
+}
+
+fn process_status_text(process: &TrackedProcess) -> String {
+    match process.status {
+        ProcessStatus::Running => "running".to_string(),
+        ProcessStatus::Exited(wait_status) => format!("exited ({})", format_wait_status(wait_status)),
+    }
+}
+
+fn all_processes_exited(processes: &[TrackedProcess]) -> bool {
+    processes
+        .iter()
+        .all(|p| matches!(p.status, ProcessStatus::Exited(_)))
+}
+
+fn monitor_processes(
+    shutdown_requested: Arc<AtomicBool>,
+    processes: &mut [TrackedProcess],
+) -> Result<(), Box<dyn Error>> {
+    let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if epoll_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+
+    let mut epoll_closed = false;
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        for (index, process) in processes.iter().enumerate() {
+            let mut event = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: index as u64,
+            };
+            let rc =
+                unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, process.pidfd, &mut event) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+
+        let mut shutdown_started = false;
+        let mut force_kill_sent = false;
+        let mut shutdown_deadline = Instant::now();
+        let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; processes.len().max(1)];
+
+        loop {
+            if shutdown_requested.load(Ordering::Relaxed) && !shutdown_started {
+                println!("core received SIGINT, shutting down tracked processes");
+                for process in processes.iter() {
+                    if matches!(process.status, ProcessStatus::Running) {
+                        let _ = pidfd_send_signal(process.pidfd, libc::SIGINT);
+                    }
+                }
+                shutdown_started = true;
+                shutdown_deadline = Instant::now() + Duration::from_secs(3);
+            }
+
+            if shutdown_started && !force_kill_sent && Instant::now() >= shutdown_deadline {
+                for process in processes.iter() {
+                    if matches!(process.status, ProcessStatus::Running) {
+                        let _ = pidfd_send_signal(process.pidfd, libc::SIGKILL);
+                    }
+                }
+                force_kill_sent = true;
+            }
+
+            let timeout_ms = 1000;
+            let ready = unsafe {
+                libc::epoll_wait(
+                    epoll_fd,
+                    events.as_mut_ptr(),
+                    events.len() as i32,
+                    timeout_ms,
+                )
+            };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err.into());
+            }
+
+            for event in events.iter().take(ready as usize) {
+                let index = event.u64 as usize;
+                if let Some(process) = processes.get_mut(index) {
+                    refresh_process_exit(process)?;
+                }
+            }
+            for process in processes.iter_mut() {
+                refresh_process_exit(process)?;
+            }
+
+            for process in processes.iter() {
+                println!(
+                    "process status: name={}, pid={}, status={}",
+                    process.name,
+                    process.pid,
+                    process_status_text(process)
+                );
+            }
+
+            if all_processes_exited(processes) {
+                break;
+            }
+        }
+
+        Ok(())
+    })();
+
+    if !epoll_closed {
+        unsafe {
+            libc::close(epoll_fd);
+        }
+        epoll_closed = true;
+    }
+
+    let _ = epoll_closed;
+    result
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let config = load_config(&args.config)?;
@@ -249,20 +510,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         IngressSigverifyQueueRegion::create(config.ingress.output_queue_size)?;
     let sigverify_scheduler_queue_region =
         SigverifySchedulerQueueRegion::create(config.sigverify.output_queue_size)?;
-    let scheduler_to_worker_queues = SchedulerWorkerQueueSet::<SchedulerToWorkerMessage>::create_scheduler_to_worker(
-        config.scheduler.num_workers,
-        config.scheduler.output_queue_size,
-    )?;
+    let scheduler_to_worker_queues =
+        SchedulerWorkerQueueSet::<SchedulerToWorkerMessage>::create_scheduler_to_worker(
+            config.scheduler.num_workers,
+            config.scheduler.output_queue_size,
+        )?;
     let worker_to_scheduler_queues =
         SchedulerWorkerQueueSet::<WorkerToSchdulerMessage>::create_worker_to_scheduler(
             config.scheduler.num_workers,
             config.scheduler.response_queue_size,
         )?;
 
-    println!(
-        "binaries: ingress={}, sigverify={}, scheduler={}",
-        config.ingress.binary, config.sigverify.binary, config.scheduler.binary
-    );
     println!("allocator: file_size={}", config.allocator_size);
     println!(
         "ingress->sigverify queue: capacity_elements={}, file_size={}",
@@ -280,6 +538,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         "worker->scheduler queues: count={}, capacity_elements={}, file_size={}",
         worker_to_scheduler_queues.count, worker_to_scheduler_queues.capacity_elements, worker_to_scheduler_queues.file_size_bytes
     );
+
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
+
+    let ingress = posix_spawn_process("ingress", &config.ingress.binary)?;
+    let mut processes = vec![ingress];
+    monitor_processes(shutdown_requested, &mut processes)?;
 
     Ok(())
 }
