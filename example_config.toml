@@ -5,7 +5,7 @@ allocator_size = 32212254720
 [ingress]
 capture_stdio = true
 output_queue_size = 8388608
-core_affinity_mask = "0xFFFF"
+core_affinity_mask = "0xF"
 
 [ingress.primary]
 binary = "./target/release/ingress"

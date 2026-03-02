@@ -2,8 +2,8 @@ use affinity::{get_allowed_cpu_ids, pin_current_thread_to_cpu, select_worker_cpu
 use clap::Parser;
 use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
-use shaq::mpmc::Producer as MpmcProducer;
 use serde::Deserialize;
+use shaq::mpmc::Producer as MpmcProducer;
 use solana_address::Address;
 use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
@@ -17,8 +17,8 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -75,7 +75,8 @@ fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
         iov_len: payload.len(),
     };
 
-    let control_len = unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<RawFd>()) as u32) as usize };
+    let control_len =
+        unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<RawFd>()) as u32) as usize };
     let mut control = vec![0u8; control_len];
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -97,8 +98,8 @@ fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let cmsg_payload_len = ((*cmsg).cmsg_len as usize)
-                    .saturating_sub(libc::CMSG_LEN(0) as usize);
+                let cmsg_payload_len =
+                    ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let num_fds = cmsg_payload_len / std::mem::size_of::<RawFd>();
                 let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 for i in 0..num_fds {
@@ -133,7 +134,9 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
     }
 }
 
-fn load_runtime_config(config_path: Option<&PathBuf>) -> Result<IngressRuntimeConfig, Box<dyn Error>> {
+fn load_runtime_config(
+    config_path: Option<&PathBuf>,
+) -> Result<IngressRuntimeConfig, Box<dyn Error>> {
     let Some(path) = config_path else {
         return Ok(IngressRuntimeConfig::default());
     };
@@ -192,53 +195,88 @@ fn run_ingress_thread(
     )?;
     let mut allocated_ptrs = Vec::with_capacity(BATCH_SIZE);
     let mut messages = Vec::with_capacity(BATCH_SIZE);
+    let mut previous_batch_payloads: Vec<Vec<u8>> = Vec::with_capacity(BATCH_SIZE);
+    let mut generated_batch_payloads: Vec<Vec<u8>> = Vec::with_capacity(BATCH_SIZE);
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
-        outstanding_allocations_by_thread[thread_index]
-            .store(allocator.outstanding_allocation_bytes() as u64, Ordering::Relaxed);
+        outstanding_allocations_by_thread[thread_index].store(
+            allocator.outstanding_allocation_bytes() as u64,
+            Ordering::Relaxed,
+        );
 
-        while Instant::now() < next_tick {
-            std::hint::spin_loop();
+        let now = Instant::now();
+        let use_previous_batch = now > next_tick && !previous_batch_payloads.is_empty();
+        if now < next_tick {
+            while Instant::now() < next_tick {
+                std::hint::spin_loop();
+            }
         }
 
         allocated_ptrs.clear();
         messages.clear();
-        for _ in 0..BATCH_SIZE {
-            let from_keypair = &keypairs[(next_destination as usize) % keypairs.len()];
-            let destination = destination_address(next_destination);
-            next_destination = next_destination.wrapping_add(1);
+        if use_previous_batch {
+            for packet in &previous_batch_payloads {
+                let packet_length = packet.len();
+                let Some(ptr) = allocator.allocate(packet_length as u32) else {
+                    allocator.clean_remote_free_lists();
+                    break;
+                };
 
-            let packet_length = template.serialized_tx.len();
-            let Some(ptr) = allocator.allocate(packet_length as u32) else {
-                allocator.clean_remote_free_lists();
-                break;
-            };
+                let tx_slice = unsafe {
+                    let tx_ptr = ptr.as_ptr();
+                    std::slice::from_raw_parts_mut(tx_ptr, packet_length)
+                };
+                tx_slice.copy_from_slice(packet);
 
-            let tx_slice = unsafe {
-                let tx_ptr = ptr.as_ptr();
-                std::slice::from_raw_parts_mut(tx_ptr, packet_length)
-            };
-            tx_slice.copy_from_slice(&template.serialized_tx);
+                let offset = unsafe { allocator.offset(ptr) };
+                messages.push(IngressSigverifyMessage {
+                    flags: 0,
+                    src_addr: [0u8; 16],
+                    packet_offset: offset as u64,
+                    packet_length: packet_length as u16,
+                });
+                allocated_ptrs.push(ptr);
+            }
+        } else {
+            generated_batch_payloads.clear();
+            for _ in 0..BATCH_SIZE {
+                let from_keypair = &keypairs[(next_destination as usize) % keypairs.len()];
+                let destination = destination_address(next_destination);
+                next_destination = next_destination.wrapping_add(1);
 
-            tx_slice[FROM_OFFSET..FROM_OFFSET + 32].copy_from_slice(from_keypair.pubkey().as_array());
+                let packet_length = template.serialized_tx.len();
+                let Some(ptr) = allocator.allocate(packet_length as u32) else {
+                    allocator.clean_remote_free_lists();
+                    break;
+                };
 
-            tx_slice[TO_OFFSET..TO_OFFSET + 32].copy_from_slice(destination.as_array());
+                let tx_slice = unsafe {
+                    let tx_ptr = ptr.as_ptr();
+                    std::slice::from_raw_parts_mut(tx_ptr, packet_length)
+                };
+                tx_slice.copy_from_slice(&template.serialized_tx);
 
-            let signature_offset = packet_length - SIGNATURE_SIZE;
-            let message_slice = &tx_slice[..signature_offset];
-            let signature = from_keypair.sign_message(message_slice);
-            tx_slice[signature_offset..packet_length].copy_from_slice(signature.as_ref());
+                tx_slice[FROM_OFFSET..FROM_OFFSET + 32]
+                    .copy_from_slice(from_keypair.pubkey().as_array());
+                tx_slice[TO_OFFSET..TO_OFFSET + 32].copy_from_slice(destination.as_array());
 
-            let offset = unsafe { allocator.offset(ptr) };
+                let signature_offset = packet_length - SIGNATURE_SIZE;
+                let message_slice = &tx_slice[..signature_offset];
+                let signature = from_keypair.sign_message(message_slice);
+                tx_slice[signature_offset..packet_length].copy_from_slice(signature.as_ref());
 
-            messages.push(IngressSigverifyMessage {
-                flags: 0,
-                src_addr: [0u8; 16],
-                packet_offset: offset as u64,
-                packet_length: packet_length as u16,
-            });
-            allocated_ptrs.push(ptr);
+                generated_batch_payloads.push(tx_slice.to_vec());
+
+                let offset = unsafe { allocator.offset(ptr) };
+                messages.push(IngressSigverifyMessage {
+                    flags: 0,
+                    src_addr: [0u8; 16],
+                    packet_offset: offset as u64,
+                    packet_length: packet_length as u16,
+                });
+                allocated_ptrs.push(ptr);
+            }
         }
 
         if !messages.is_empty() && !queue.try_write_slice(&messages) {
@@ -248,6 +286,10 @@ fn run_ingress_thread(
             dropped_messages.fetch_add(messages.len() as u64, Ordering::Relaxed);
         } else if !messages.is_empty() {
             sent_messages.fetch_add(messages.len() as u64, Ordering::Relaxed);
+            if !use_previous_batch && !generated_batch_payloads.is_empty() {
+                previous_batch_payloads.clear();
+                previous_batch_payloads.extend(generated_batch_payloads.iter().cloned());
+            }
         }
 
         let now = Instant::now();
@@ -284,7 +326,8 @@ fn build_transfer_template(
         recent_blockhash.clone(),
         v1::TransactionConfig::empty(),
     )?;
-    let transaction = VersionedTransaction::try_new(VersionedMessage::V1(message), &[from_keypair])?;
+    let transaction =
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[from_keypair])?;
     let serialized_tx = wincode::serialize(&transaction)?;
     let packet_length = serialized_tx.len();
     if packet_length > u16::MAX as usize {
@@ -312,9 +355,7 @@ fn build_transfer_template(
         .into());
     }
 
-    Ok(TransferTemplate {
-        serialized_tx,
-    })
+    Ok(TransferTemplate { serialized_tx })
 }
 
 fn build_system_transfer_instruction(from: Address, to: Address, lamports: u64) -> Instruction {
@@ -348,7 +389,10 @@ mod tests {
         assert!(FROM_OFFSET + 32 <= bytes.len());
 
         assert_eq!(&bytes[TO_OFFSET..TO_OFFSET + 32], to.as_array());
-        assert_eq!(&bytes[FROM_OFFSET..FROM_OFFSET + 32], from.pubkey().as_array());
+        assert_eq!(
+            &bytes[FROM_OFFSET..FROM_OFFSET + 32],
+            from.pubkey().as_array()
+        );
 
         let signature_offset = bytes.len() - SIGNATURE_SIZE;
         let expected_signature = from.sign_message(&bytes[..signature_offset]);
