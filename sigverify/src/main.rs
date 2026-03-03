@@ -151,10 +151,10 @@ fn verify_packet_signature(packet_bytes: &[u8]) -> bool {
     let Some(message_bytes) = tx_view.message_bytes() else {
         return false;
     };
-    // verifying_key
-    //     .verify_strict(message_bytes, &signature)
-    //     .is_ok()
-    true
+    verifying_key
+        .verify_strict(message_bytes, &signature)
+        .is_ok()
+    // true
 }
 
 fn run_sigverify_thread(
@@ -187,21 +187,9 @@ fn run_sigverify_thread(
         unsafe { MpmcProducer::<SigverifySchedulerMessage>::join(&scheduler_queue_file)? };
 
     let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
-    let mut pending_write = Vec::with_capacity(BATCH_SIZE);
     let mut ingress_batch = [EMPTY_INGRESS_MESSAGE; BATCH_SIZE];
     let mut did_work = false;
     while !shutdown_requested.load(Ordering::Relaxed) {
-        if !pending_write.is_empty() {
-            if scheduler_queue.try_write_slice(&pending_write) {
-                passed_txs.fetch_add(pending_write.len() as u64, Ordering::Relaxed);
-                pending_write.clear();
-                did_work = true;
-            } else if !shutdown_requested.load(Ordering::Relaxed) {
-                std::hint::spin_loop();
-                continue;
-            }
-        }
-
         outgoing_batch.clear();
         let ingress_batch_len = {
             let mut copied = 0usize;
@@ -240,17 +228,11 @@ fn run_sigverify_thread(
                 passed_txs.fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
                 did_work = true;
             } else {
-                pending_write.clear();
-                pending_write.extend_from_slice(&outgoing_batch);
-                if shutdown_requested.load(Ordering::Relaxed) {
-                    dropped_due_scheduler_capacity
-                        .fetch_add(pending_write.len() as u64, Ordering::Relaxed);
-                    for message in &pending_write {
-                        unsafe { allocator.free_offset(message.packet_offset as usize) };
-                    }
-                    pending_write.clear();
-                } else {
-                    std::hint::spin_loop();
+                // Drop-on-full to avoid blocking ingress draining when scheduler is saturated.
+                dropped_due_scheduler_capacity
+                    .fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
+                for message in &outgoing_batch {
+                    unsafe { allocator.free_offset(message.packet_offset as usize) };
                 }
             }
         }
@@ -259,14 +241,6 @@ fn run_sigverify_thread(
             std::hint::spin_loop();
         }
         did_work = false;
-    }
-
-    if !pending_write.is_empty() {
-        dropped_due_scheduler_capacity.fetch_add(pending_write.len() as u64, Ordering::Relaxed);
-        for message in &pending_write {
-            unsafe { allocator.free_offset(message.packet_offset as usize) };
-        }
-        pending_write.clear();
     }
 
     Ok(())
