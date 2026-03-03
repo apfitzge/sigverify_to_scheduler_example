@@ -1,6 +1,9 @@
 use affinity::{get_allowed_cpu_ids, pin_current_thread_to_cpu, select_worker_cpu_ids};
 use clap::Parser;
 use ingress_sigverify_types::IngressSigverifyMessage;
+use transaction_view::{
+    FROM_OFFSET, SIGNATURE_SIZE, TO_OFFSET, TransactionView, TransactionViewMut,
+};
 use rts_alloc::Allocator;
 use serde::Deserialize;
 use shaq::mpmc::Producer as MpmcProducer;
@@ -22,9 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const FROM_OFFSET: usize = 42;
-const TO_OFFSET: usize = FROM_OFFSET + 32;
-const SIGNATURE_SIZE: usize = 64;
+const COMPUTE_UNIT_LIMIT: u32 = 150;
+const PRIORITY_FEE_XOR_MASK: u64 = 0x9E37_79B9_7F4A_7C15;
+const PRIORITY_FEE_ROTATE_BITS: u32 = 17;
 
 #[derive(Debug, Parser)]
 #[command(name = "ingress")]
@@ -206,7 +209,7 @@ fn run_ingress_thread(
         );
 
         let now = Instant::now();
-        let use_previous_batch = now > next_tick && !previous_batch_payloads.is_empty();
+        let use_previous_batch = now >= next_tick && !previous_batch_payloads.is_empty();
         if now < next_tick {
             while Instant::now() < next_tick {
                 std::hint::spin_loop();
@@ -257,14 +260,18 @@ fn run_ingress_thread(
                 };
                 tx_slice.copy_from_slice(&template.serialized_tx);
 
-                tx_slice[FROM_OFFSET..FROM_OFFSET + 32]
-                    .copy_from_slice(from_keypair.pubkey().as_array());
-                tx_slice[TO_OFFSET..TO_OFFSET + 32].copy_from_slice(destination.as_array());
-
-                let signature_offset = packet_length - SIGNATURE_SIZE;
-                let message_slice = &tx_slice[..signature_offset];
+                let mut tx_view = TransactionViewMut::from_bytes(tx_slice);
+                let compute_unit_price = priority_fee_for_counter(next_destination);
+                let message_slice = unsafe {
+                    tx_view.set_from_pubkey_unchecked(from_keypair.pubkey().as_array());
+                    tx_view.set_to_pubkey_unchecked(destination.as_array());
+                    tx_view.set_priority_fee_unchecked(compute_unit_price);
+                    tx_view.message_bytes_unchecked()
+                };
                 let signature = from_keypair.sign_message(message_slice);
-                tx_slice[signature_offset..packet_length].copy_from_slice(signature.as_ref());
+                let signature_bytes: &[u8; SIGNATURE_SIZE] =
+                    unsafe { &*(signature.as_ref().as_ptr().cast::<[u8; SIGNATURE_SIZE]>()) };
+                unsafe { tx_view.set_signature_unchecked(signature_bytes) };
 
                 generated_batch_payloads.push(tx_slice.to_vec());
 
@@ -292,12 +299,9 @@ fn run_ingress_thread(
             }
         }
 
-        let now = Instant::now();
-        if now >= next_tick {
-            next_tick = now + tick;
-        } else {
-            next_tick += tick;
-        }
+        // Keep cadence phase fixed relative to the initial schedule.
+        // Re-anchoring to `now + tick` hides missed deadlines and skews observed pacing.
+        next_tick += tick;
     }
     outstanding_allocations_by_thread[thread_index].store(0, Ordering::Relaxed);
 
@@ -319,12 +323,15 @@ fn build_transfer_template(
     to_address: Address,
     recent_blockhash: &Hash,
 ) -> Result<TransferTemplate, Box<dyn Error>> {
+    let initial_compute_unit_price = priority_fee_for_counter(0);
     let instruction = build_system_transfer_instruction(from_keypair.pubkey(), to_address, 1);
     let message = v1::Message::try_compile_with_config(
         &from_keypair.pubkey(),
         &[instruction],
         recent_blockhash.clone(),
-        v1::TransactionConfig::empty(),
+        v1::TransactionConfig::empty()
+            .with_compute_unit_limit(COMPUTE_UNIT_LIMIT)
+            .with_priority_fee(initial_compute_unit_price),
     )?;
     let transaction =
         VersionedTransaction::try_new(VersionedMessage::V1(message), &[from_keypair])?;
@@ -337,17 +344,15 @@ fn build_transfer_template(
         return Err("serialized transaction too small for trailing signature".into());
     }
 
-    if FROM_OFFSET + 32 > packet_length || TO_OFFSET + 32 > packet_length {
-        return Err("hard-coded key offsets out of bounds for serialized template".into());
-    }
-    if serialized_tx[TO_OFFSET..TO_OFFSET + 32] != *to_address.as_array() {
+    let tx_view = TransactionView::from_bytes(&serialized_tx);
+    if tx_view.to_pubkey() != Some(to_address.as_array()) {
         return Err(format!(
             "to_offset assertion failed: expected key at offset {}",
             TO_OFFSET
         )
         .into());
     }
-    if serialized_tx[FROM_OFFSET..FROM_OFFSET + 32] != *from_keypair.pubkey().as_array() {
+    if tx_view.from_pubkey() != Some(from_keypair.pubkey().as_array()) {
         return Err(format!(
             "from_offset assertion failed: expected key at offset {}",
             FROM_OFFSET
@@ -356,6 +361,10 @@ fn build_transfer_template(
     }
 
     Ok(TransferTemplate { serialized_tx })
+}
+
+fn priority_fee_for_counter(counter: u64) -> u64 {
+    counter.rotate_left(PRIORITY_FEE_ROTATE_BITS) ^ counter ^ PRIORITY_FEE_XOR_MASK
 }
 
 fn build_system_transfer_instruction(from: Address, to: Address, lamports: u64) -> Instruction {
@@ -369,40 +378,6 @@ fn build_system_transfer_instruction(from: Address, to: Address, lamports: u64) 
         program_id: system_program::id(),
         accounts: vec![AccountMeta::new(from, true), AccountMeta::new(to, false)],
         data,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transfer_template_offsets_are_correct() -> Result<(), Box<dyn Error>> {
-        let from = Keypair::new();
-        let to = destination_address(42);
-        let recent_blockhash = Hash::new_from_array([9u8; 32]);
-        let template = build_transfer_template(&from, to, &recent_blockhash)?;
-        let bytes = &template.serialized_tx;
-
-        assert!(bytes.len() > SIGNATURE_SIZE);
-        assert!(TO_OFFSET + 32 <= bytes.len());
-        assert!(FROM_OFFSET + 32 <= bytes.len());
-
-        assert_eq!(&bytes[TO_OFFSET..TO_OFFSET + 32], to.as_array());
-        assert_eq!(
-            &bytes[FROM_OFFSET..FROM_OFFSET + 32],
-            from.pubkey().as_array()
-        );
-
-        let signature_offset = bytes.len() - SIGNATURE_SIZE;
-        let expected_signature = from.sign_message(&bytes[..signature_offset]);
-        assert_eq!(
-            &bytes[signature_offset..],
-            expected_signature.as_ref(),
-            "trailing 64 bytes should be the message signature"
-        );
-
-        Ok(())
     }
 }
 
@@ -429,8 +404,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    let mut handles: Vec<JoinHandle<Result<(), String>>> =
-        Vec::with_capacity(runtime_config.num_threads);
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(runtime_config.num_threads);
     for thread_index in 0..runtime_config.num_threads {
         let worker_shutdown = Arc::clone(&shutdown_requested);
         let worker_sent_messages = Arc::clone(&sent_messages);
@@ -454,7 +428,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 worker_outstanding_allocations,
                 worker_shutdown,
             )
-            .map_err(|err| err.to_string())
+            .unwrap_or_else(|err| panic!("{err}"));
         }));
     }
 
@@ -473,12 +447,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     for handle in handles {
-        let thread_result = handle
-            .join()
-            .map_err(|_| "ingress worker thread panicked".to_string())?;
-        if let Err(err) = thread_result {
-            return Err(err.into());
-        }
+        handle.join().expect("ingress worker thread panicked");
     }
     Ok(())
 }

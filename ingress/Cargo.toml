@@ -21,3 +21,4 @@ solana-system-interface = { workspace = true }
 solana-instruction = { workspace = true }
 wincode = { workspace = true }
 affinity = { workspace = true }
+transaction_view = { workspace = true }

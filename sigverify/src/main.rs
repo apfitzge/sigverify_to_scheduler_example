@@ -2,6 +2,7 @@ use affinity::{get_allowed_cpu_ids, pin_current_thread_to_cpu, select_worker_cpu
 use clap::Parser;
 use ed25519_dalek::{Signature, VerifyingKey};
 use ingress_sigverify_types::IngressSigverifyMessage;
+use transaction_view::TransactionView;
 use rts_alloc::FreeOnlyAllocator;
 use serde::Deserialize;
 use shaq::mpmc::{Consumer as MpmcConsumer, Producer as MpmcProducer};
@@ -15,9 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
-
-const FROM_OFFSET: usize = 42;
-const SIGNATURE_SIZE: usize = 64;
 
 #[derive(Debug, Parser)]
 #[command(name = "sigverify")]
@@ -137,26 +135,22 @@ fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
 }
 
 fn verify_packet_signature(packet_bytes: &[u8]) -> bool {
-    if packet_bytes.len() < SIGNATURE_SIZE {
+    let tx_view = TransactionView::from_bytes(packet_bytes);
+    let Some(pubkey_bytes) = tx_view.from_pubkey() else {
         return false;
-    }
-    let signature_offset = packet_bytes.len() - SIGNATURE_SIZE;
-    if FROM_OFFSET + 32 > signature_offset {
-        return false;
-    }
-
-    let pubkey_bytes: &[u8; 32] =
-        unsafe { &*(packet_bytes.as_ptr().add(FROM_OFFSET).cast::<[u8; 32]>()) };
+    };
     let verifying_key = match VerifyingKey::from_bytes(pubkey_bytes) {
         Ok(key) => key,
         Err(_) => return false,
     };
 
-    let mut signature_bytes = [0u8; SIGNATURE_SIZE];
-    signature_bytes.copy_from_slice(&packet_bytes[signature_offset..]);
-    let signature = Signature::from_bytes(&signature_bytes);
-
-    let message_bytes = &packet_bytes[..signature_offset];
+    let Some(signature_bytes) = tx_view.signature() else {
+        return false;
+    };
+    let signature = Signature::from_bytes(signature_bytes);
+    let Some(message_bytes) = tx_view.message_bytes() else {
+        return false;
+    };
     verifying_key
         .verify_strict(message_bytes, &signature)
         .is_ok()

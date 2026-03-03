@@ -1,0 +1,16 @@
+[package]
+name = "transaction_view"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+solana-transaction = { workspace = true }
+solana-message = { workspace = true }
+solana-keypair = { workspace = true }
+solana-address = { workspace = true }
+solana-hash = { workspace = true }
+solana-system-interface = { workspace = true }
+solana-instruction = { workspace = true }
+wincode = { workspace = true }
