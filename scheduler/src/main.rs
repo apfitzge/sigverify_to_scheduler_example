@@ -4,6 +4,7 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerTo
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::SigverifySchedulerMessage;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::mem::size_of;
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use transaction_view::TransactionView;
 
 #[derive(Debug, Parser)]
 #[command(name = "scheduler")]
@@ -114,6 +116,9 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     const INPUT_BATCH_SIZE: usize = 16;
+    const DISPATCH_BATCH_SIZE: usize = 16;
+    const QUEUE_CAPACITY_TXS: usize = 500_000;
+    const BASE_FEE: u64 = 2_500;
 
     let args = Args::parse();
     let _ = args.config.as_ref();
@@ -150,8 +155,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut round_robin_worker = 0usize;
     let mut packets_seen_per_sec: u64 = 0;
     let mut packets_sent_per_sec: u64 = 0;
+    let mut packets_dropped_per_sec: u64 = 0;
     let mut batches_sent_per_sec: u64 = 0;
     let mut batches_received_back_per_sec: u64 = 0;
+    let mut priority_queue: BTreeMap<u64, VecDeque<SigverifySchedulerMessage>> = BTreeMap::new();
+    let mut queued_txs: usize = 0;
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
@@ -160,8 +168,63 @@ fn main() -> Result<(), Box<dyn Error>> {
             let input_batch: Vec<SigverifySchedulerMessage> = batch_iter.collect();
             if !input_batch.is_empty() {
                 packets_seen_per_sec += input_batch.len() as u64;
+                for packet in input_batch {
+                    let packet_ptr =
+                        unsafe { allocator.ptr_from_offset(packet.packet_offset as usize) };
+                    let packet_len = packet.packet_length as usize;
+                    let packet_bytes =
+                        unsafe { std::slice::from_raw_parts(packet_ptr.as_ptr(), packet_len) };
+                    let tx_view = TransactionView::from_bytes(packet_bytes);
+                    let priority_fee = tx_view.priority_fee().unwrap_or(0);
+                    let cu_limit = tx_view.compute_unit_limit().unwrap_or(1).max(1) as u64;
+                    let priority = BASE_FEE.saturating_add(priority_fee) / cu_limit;
+                    priority_queue.entry(priority).or_default().push_back(packet);
+                    queued_txs += 1;
+                }
 
-                let alloc_size = input_batch.len() * size_of::<TransactionItem>();
+                while queued_txs > QUEUE_CAPACITY_TXS {
+                    let Some(lowest_priority) = priority_queue.first_key_value().map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    let mut remove_key = false;
+                    if let Some(bucket) = priority_queue.get_mut(&lowest_priority) {
+                        if let Some(dropped_tx) = bucket.pop_front() {
+                            unsafe { allocator.free_offset(dropped_tx.packet_offset as usize) };
+                            queued_txs -= 1;
+                            packets_dropped_per_sec += 1;
+                        }
+                        remove_key = bucket.is_empty();
+                    }
+                    if remove_key {
+                        priority_queue.remove(&lowest_priority);
+                    }
+                }
+            }
+        }
+
+        if queued_txs > 0 {
+            let mut batch = Vec::with_capacity(DISPATCH_BATCH_SIZE);
+            while batch.len() < DISPATCH_BATCH_SIZE && queued_txs > 0 {
+                let Some(highest_priority) = priority_queue.last_key_value().map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                let mut remove_key = false;
+                if let Some(bucket) = priority_queue.get_mut(&highest_priority) {
+                    if let Some(tx) = bucket.pop_front() {
+                        batch.push(tx);
+                        queued_txs -= 1;
+                    }
+                    remove_key = bucket.is_empty();
+                }
+                if remove_key {
+                    priority_queue.remove(&highest_priority);
+                }
+            }
+
+            if !batch.is_empty() {
+                let alloc_size = batch.len() * size_of::<TransactionItem>();
                 let alloc_ptr = loop {
                     if let Some(ptr) = allocator.allocate(alloc_size as u32) {
                         break Some(ptr);
@@ -178,7 +241,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
 
                 let tx_items = alloc_ptr.cast::<TransactionItem>().as_ptr();
-                for (i, packet) in input_batch.iter().enumerate() {
+                for (i, packet) in batch.iter().enumerate() {
                     unsafe {
                         tx_items.add(i).write(TransactionItem {
                             transaction_offset: packet.packet_offset,
@@ -193,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                 let mut message = SchedulerToWorkerMessage {
                     flags: 0,
-                    num_transactions: input_batch.len() as u8,
+                    num_transactions: batch.len() as u8,
                     transaction_batch_offset: batch_offset as u64,
                 };
 
@@ -203,7 +266,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     match producer.try_write(message) {
                         Ok(()) => {
                             producer.commit();
-                            packets_sent_per_sec += input_batch.len() as u64;
+                            packets_sent_per_sec += batch.len() as u64;
                             batches_sent_per_sec += 1;
                             break;
                         }
@@ -247,15 +310,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         let now = Instant::now();
         if now >= next_stats {
             println!(
-                "[SCHEDULER] packets_seen_per_sec={}, packets_sent_per_sec={}, batches_sent_per_sec={}, batches_received_back_per_sec={}, outstanding_allocation_bytes={}",
+                "[SCHEDULER] packets_seen_per_sec={}, packets_sent_per_sec={}, packets_dropped_per_sec={}, queued_txs={}, batches_sent_per_sec={}, batches_received_back_per_sec={}, outstanding_allocation_bytes={}",
                 packets_seen_per_sec,
                 packets_sent_per_sec,
+                packets_dropped_per_sec,
+                queued_txs,
                 batches_sent_per_sec,
                 batches_received_back_per_sec,
                 allocator.outstanding_allocation_bytes()
             );
             packets_seen_per_sec = 0;
             packets_sent_per_sec = 0;
+            packets_dropped_per_sec = 0;
             batches_sent_per_sec = 0;
             batches_received_back_per_sec = 0;
             next_stats = now + Duration::from_secs(1);

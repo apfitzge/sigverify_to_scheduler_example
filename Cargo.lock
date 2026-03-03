@@ -735,6 +735,7 @@ dependencies = [
  "shaq",
  "signal-hook",
  "sigverify_scheduler_types",
+ "transaction_view",
 ]
 
 [[package]]

@@ -11,3 +11,4 @@ clap = { workspace = true }
 libc = { workspace = true }
 sigverify_scheduler_types = { workspace = true }
 scheduler_worker_types = { workspace = true }
+transaction_view = { workspace = true }

@@ -21,7 +21,7 @@ binary = "./target/release/sigverify"
 config_path = "./example_sigverify_config.toml"
 
 [scheduler]
-capture_stdio = false
+capture_stdio = true
 output_queue_size = 4096
 response_queue_size = 4096
 core_affinity_mask = "0x20000000000"
