@@ -29,6 +29,12 @@ struct Args {
     config: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TransactionPriorityId {
+    priority: u64,
+    index: u64,
+}
+
 fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error>> {
     const MAX_HANDFOFF_FDS: usize = 4096;
     const SCHEDULER_PAYLOAD_LEN: usize = 12;
@@ -153,6 +159,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     const DISPATCH_BATCH_SIZE: usize = 16;
     const QUEUE_CAPACITY_TXS: usize = 500_000;
     const BASE_FEE: u64 = 2_500;
+    const MAX_SCHEDULE_DURATION: Duration = Duration::from_millis(1);
 
     let args = Args::parse();
     let _ = args.config.as_ref();
@@ -192,9 +199,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut packets_dropped_per_sec: u64 = 0;
     let mut batches_sent_per_sec: u64 = 0;
     let mut batches_received_back_per_sec: u64 = 0;
-    let mut priority_queue: BTreeMap<(u64, u64), SigverifySchedulerMessage> = BTreeMap::new();
+    let mut priority_queue: BTreeMap<TransactionPriorityId, SigverifySchedulerMessage> =
+        BTreeMap::new();
     let mut queued_txs: usize = 0;
-    let mut next_sequence: u64 = 0;
+    let mut next_priority_index: u64 = u64::MAX;
     let mut thread_aware_locks = ThreadAwareAccountLocks::new(num_workers);
 
     while !shutdown_requested.load(Ordering::Relaxed) {
@@ -209,8 +217,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let priority_fee = tx_view.priority_fee().unwrap_or(0);
                     let cu_limit = tx_view.compute_unit_limit().unwrap_or(1).max(1) as u64;
                     let priority = BASE_FEE.saturating_add(priority_fee) / cu_limit;
-                    priority_queue.insert((priority, next_sequence), packet);
-                    next_sequence = next_sequence.wrapping_add(1);
+                    let priority_id = TransactionPriorityId {
+                        priority,
+                        index: next_priority_index,
+                    };
+                    priority_queue.insert(priority_id, packet);
+                    next_priority_index = next_priority_index.wrapping_sub(1);
                     queued_txs += 1;
                 }
 
@@ -229,21 +241,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         if queued_txs > 0 {
-            let mut worker_batches: Vec<Vec<SigverifySchedulerMessage>> = (0..num_workers)
-                .map(|_| Vec::with_capacity(DISPATCH_BATCH_SIZE))
-                .collect();
-            let mut deferred: Vec<((u64, u64), SigverifySchedulerMessage)> = Vec::new();
+            let schedule_deadline = Instant::now() + MAX_SCHEDULE_DURATION;
+            let mut worker_batches: Vec<Vec<(TransactionPriorityId, SigverifySchedulerMessage)>> =
+                (0..num_workers)
+                    .map(|_| Vec::with_capacity(DISPATCH_BATCH_SIZE))
+                    .collect();
+            let mut deferred: Vec<(TransactionPriorityId, SigverifySchedulerMessage)> = Vec::new();
             let mut selected_txs = 0usize;
             let scan_budget = queued_txs;
             let mut scanned_txs = 0usize;
 
-            while selected_txs < DISPATCH_BATCH_SIZE && scanned_txs < scan_budget && queued_txs > 0 {
+            while selected_txs < DISPATCH_BATCH_SIZE
+                && scanned_txs < scan_budget
+                && queued_txs > 0
+                && Instant::now() < schedule_deadline
+            {
                 scanned_txs += 1;
-                let Some(highest_key) = priority_queue.last_key_value().map(|(k, _)| *k)
+                let Some(highest_priority_id) = priority_queue.last_key_value().map(|(k, _)| *k)
                 else {
                     break;
                 };
-                let Some(tx) = priority_queue.remove(&highest_key) else {
+                let Some(tx) = priority_queue.remove(&highest_priority_id) else {
                     continue;
                 };
                 queued_txs -= 1;
@@ -265,15 +283,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .ok();
 
                 if let Some(thread_id) = maybe_thread {
-                    worker_batches[thread_id].push(tx);
+                    worker_batches[thread_id].push((highest_priority_id, tx));
                     selected_txs += 1;
                 } else {
-                    deferred.push((highest_key, tx));
+                    deferred.push((highest_priority_id, tx));
                 }
             }
 
-            for (key, tx) in deferred {
-                priority_queue.insert(key, tx);
+            for (priority_id, tx) in deferred {
+                priority_queue.insert(priority_id, tx);
                 queued_txs += 1;
             }
 
@@ -282,8 +300,25 @@ fn main() -> Result<(), Box<dyn Error>> {
                     continue;
                 }
 
+                if Instant::now() >= schedule_deadline {
+                    for (priority_id, tx) in batch {
+                        let tx_view = transaction_view_from_message(&allocator, &tx);
+                        thread_aware_locks.unlock_accounts(
+                            tx_view.write_locks(),
+                            std::iter::empty(),
+                            worker_index,
+                        );
+                        priority_queue.insert(priority_id, tx);
+                        queued_txs += 1;
+                    }
+                    continue;
+                }
+
                 let alloc_size = batch.len() * size_of::<TransactionItem>();
                 let alloc_ptr = loop {
+                    if Instant::now() >= schedule_deadline {
+                        break None;
+                    }
                     if let Some(ptr) = allocator.allocate(alloc_size as u32) {
                         break Some(ptr);
                     }
@@ -295,11 +330,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
 
                 let Some(alloc_ptr) = alloc_ptr else {
-                    break;
+                    for (priority_id, tx) in batch {
+                        let tx_view = transaction_view_from_message(&allocator, &tx);
+                        thread_aware_locks.unlock_accounts(
+                            tx_view.write_locks(),
+                            std::iter::empty(),
+                            worker_index,
+                        );
+                        priority_queue.insert(priority_id, tx);
+                        queued_txs += 1;
+                    }
+                    continue;
                 };
 
                 let tx_items = alloc_ptr.cast::<TransactionItem>().as_ptr();
-                for (i, packet) in batch.iter().enumerate() {
+                for (i, (_, packet)) in batch.iter().enumerate() {
                     unsafe {
                         tx_items.add(i).write(TransactionItem {
                             transaction_offset: packet.packet_offset,
@@ -310,52 +355,32 @@ fn main() -> Result<(), Box<dyn Error>> {
 
                 let batch_offset = unsafe { allocator.offset(alloc_ptr) };
 
-                let mut message = SchedulerToWorkerMessage {
+                let message = SchedulerToWorkerMessage {
                     flags: 0,
                     num_transactions: batch.len() as u8,
                     transaction_batch_offset: batch_offset as u64,
                 };
 
-                loop {
-                    let producer = &mut scheduler_to_worker_queues[worker_index];
-                    producer.sync();
-                    match producer.try_write(message) {
-                        Ok(()) => {
-                            producer.commit();
-                            packets_sent_per_sec += batch.len() as u64;
-                            batches_sent_per_sec += 1;
-                            break;
+                let producer = &mut scheduler_to_worker_queues[worker_index];
+                producer.sync();
+                match producer.try_write(message) {
+                    Ok(()) => {
+                        producer.commit();
+                        packets_sent_per_sec += batch.len() as u64;
+                        batches_sent_per_sec += 1;
+                    }
+                    Err(_returned) => {
+                        for (priority_id, tx) in &batch {
+                            let tx_view = transaction_view_from_message(&allocator, tx);
+                            thread_aware_locks.unlock_accounts(
+                                tx_view.write_locks(),
+                                std::iter::empty(),
+                                worker_index,
+                            );
+                            priority_queue.insert(*priority_id, *tx);
+                            queued_txs += 1;
                         }
-                        Err(returned) => {
-                            message = returned;
-                            if shutdown_requested.load(Ordering::Relaxed) {
-                                let batch_ptr = unsafe {
-                                    allocator.ptr_from_offset(batch_offset as usize)
-                                };
-                                let tx_items_ptr = batch_ptr.cast::<TransactionItem>().as_ptr();
-                                for i in 0..batch.len() {
-                                    let item = unsafe { *tx_items_ptr.add(i) };
-                                    let tx_ptr = unsafe {
-                                        allocator.ptr_from_offset(item.transaction_offset as usize)
-                                    };
-                                    let tx_bytes = unsafe {
-                                        std::slice::from_raw_parts(
-                                            tx_ptr.as_ptr(),
-                                            item.transaction_length as usize,
-                                        )
-                                    };
-                                    let tx_view = TransactionView::from_bytes(tx_bytes);
-                                    thread_aware_locks.unlock_accounts(
-                                        tx_view.write_locks(),
-                                        std::iter::empty(),
-                                        worker_index,
-                                    );
-                                }
-                                unsafe { allocator.free_offset(batch_offset) };
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
+                        unsafe { allocator.free_offset(batch_offset) };
                     }
                 }
             }
