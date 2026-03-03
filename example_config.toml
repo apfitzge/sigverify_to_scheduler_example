@@ -33,4 +33,4 @@ config_path = "./example_scheduler_config.toml"
 [workers]
 num_workers = 4
 core_affinity_mask = "0x3C0000000000"
-worker_delay_ns = 1000
+worker_delay_ns = 1
