@@ -1,3 +1,5 @@
+use solana_pubkey::Pubkey;
+
 pub const PUBKEY_SIZE: usize = 32;
 pub const FROM_OFFSET: usize = 42;
 pub const TO_OFFSET: usize = FROM_OFFSET + PUBKEY_SIZE;
@@ -47,6 +49,23 @@ impl TransactionView {
     pub fn compute_unit_limit(&self) -> Option<u32> {
         let bytes = self.read_array::<4>(COMPUTE_UNIT_LIMIT_OFFSET)?;
         Some(u32::from_le_bytes(*bytes))
+    }
+
+    pub fn write_locks(&self) -> impl Iterator<Item = &Pubkey> + Clone + '_ {
+        debug_assert!(self.len >= TO_OFFSET + PUBKEY_SIZE);
+        let first_byte = self.first_byte;
+        (0..2).map(move |idx| {
+            // SAFETY: callers use this only for transactions that match the expected
+            // fixed layout where FROM/TO pubkeys are at constant offsets.
+            unsafe {
+                first_byte
+                    .byte_add(FROM_OFFSET)
+                    .byte_add(PUBKEY_SIZE * idx)
+                    .cast::<Pubkey>()
+                    .as_ref()
+                    .unwrap_unchecked()
+            }
+        })
     }
 
     pub fn signature_offset(&self) -> Option<usize> {

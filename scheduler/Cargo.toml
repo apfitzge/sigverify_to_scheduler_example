@@ -12,3 +12,4 @@ libc = { workspace = true }
 sigverify_scheduler_types = { workspace = true }
 scheduler_worker_types = { workspace = true }
 transaction_view = { workspace = true }
+agave-scheduling-utils = { version = "4.0.0-alpha.0", features = ["agave-unstable-api"] }
