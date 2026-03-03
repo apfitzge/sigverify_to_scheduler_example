@@ -345,14 +345,14 @@ fn build_transfer_template(
     }
 
     let tx_view = TransactionView::from_bytes(&serialized_tx);
-    if tx_view.to_pubkey() != Some(to_address.as_array()) {
+    if tx_view.to_pubkey() != to_address.as_array() {
         return Err(format!(
             "to_offset assertion failed: expected key at offset {}",
             TO_OFFSET
         )
         .into());
     }
-    if tx_view.from_pubkey() != Some(from_keypair.pubkey().as_array()) {
+    if tx_view.from_pubkey() != from_keypair.pubkey().as_array() {
         return Err(format!(
             "from_offset assertion failed: expected key at offset {}",
             FROM_OFFSET

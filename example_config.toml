@@ -8,7 +8,7 @@ output_queue_size = 8388608
 core_affinity_mask = "0xF"
 
 [ingress.primary]
-binary = "./target/release/ingress"
+binary = "./target/release-with-debug/ingress"
 config_path = "./example_ingress_config.toml"
 
 [sigverify]
@@ -17,7 +17,7 @@ output_queue_size = 8388608
 core_affinity_mask = "0x1FFFFFE0000"
 
 [sigverify.primary]
-binary = "./target/release/sigverify"
+binary = "./target/release-with-debug/sigverify"
 config_path = "./example_sigverify_config.toml"
 
 [scheduler]
@@ -27,7 +27,7 @@ response_queue_size = 4096
 core_affinity_mask = "0x20000000000"
 
 [scheduler.primary]
-binary = "./target/release/scheduler"
+binary = "./target/release-with-debug/scheduler"
 config_path = "./example_scheduler_config.toml"
 
 [workers]

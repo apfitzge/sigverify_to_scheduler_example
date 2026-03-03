@@ -24,62 +24,71 @@ impl TransactionView {
         self.len
     }
 
-    fn read_array<const N: usize>(&self, offset: usize) -> Option<&[u8; N]> {
-        let end = offset.checked_add(N)?;
-        if end > self.len {
-            return None;
-        }
-        // Bounds are checked above; pointer is assumed valid for the view lifetime.
-        Some(unsafe { &*self.first_byte.add(offset).cast::<[u8; N]>() })
+    #[inline(always)]
+    fn read_array<const N: usize>(&self, offset: usize) -> &[u8; N] {
+        unsafe { &*self.first_byte.add(offset).cast::<[u8; N]>() }
     }
 
-    pub fn from_pubkey(&self) -> Option<&[u8; PUBKEY_SIZE]> {
+    #[inline(always)]
+    pub fn from_pubkey(&self) -> &[u8; PUBKEY_SIZE] {
         self.read_array::<PUBKEY_SIZE>(FROM_OFFSET)
     }
 
-    pub fn to_pubkey(&self) -> Option<&[u8; PUBKEY_SIZE]> {
+    #[inline(always)]
+    pub fn to_pubkey(&self) -> &[u8; PUBKEY_SIZE] {
         self.read_array::<PUBKEY_SIZE>(TO_OFFSET)
     }
 
-    pub fn priority_fee(&self) -> Option<u64> {
-        let bytes = self.read_array::<8>(PRIORITY_FEE_OFFSET)?;
-        Some(u64::from_le_bytes(*bytes))
+    #[inline(always)]
+    pub fn priority_fee(&self) -> u64 {
+        unsafe {
+            let value = self
+                .first_byte
+                .byte_add(PRIORITY_FEE_OFFSET)
+                .cast::<u64>()
+                .read_unaligned();
+            u64::from_le(value)
+        }
     }
 
-    pub fn compute_unit_limit(&self) -> Option<u32> {
-        let bytes = self.read_array::<4>(COMPUTE_UNIT_LIMIT_OFFSET)?;
-        Some(u32::from_le_bytes(*bytes))
+    #[inline(always)]
+    pub fn compute_unit_limit(&self) -> u32 {
+        unsafe {
+            let value = self
+                .first_byte
+                .byte_add(COMPUTE_UNIT_LIMIT_OFFSET)
+                .cast::<u32>()
+                .read_unaligned();
+            u32::from_le(value)
+        }
     }
 
     pub fn write_locks(&self) -> impl Iterator<Item = &Pubkey> + Clone + '_ {
-        debug_assert!(self.len >= TO_OFFSET + PUBKEY_SIZE);
         let first_byte = self.first_byte;
-        (0..2).map(move |idx| {
-            // SAFETY: callers use this only for transactions that match the expected
-            // fixed layout where FROM/TO pubkeys are at constant offsets.
-            unsafe {
-                first_byte
-                    .byte_add(FROM_OFFSET)
-                    .byte_add(PUBKEY_SIZE * idx)
-                    .cast::<Pubkey>()
-                    .as_ref()
-                    .unwrap_unchecked()
-            }
+        (0..2).map(move |idx| unsafe {
+            first_byte
+                .byte_add(FROM_OFFSET)
+                .byte_add(PUBKEY_SIZE * idx)
+                .cast::<Pubkey>()
+                .as_ref()
+                .unwrap_unchecked()
         })
     }
 
-    pub fn signature_offset(&self) -> Option<usize> {
-        self.len.checked_sub(SIGNATURE_SIZE)
+    #[inline(always)]
+    pub fn signature_offset(&self) -> usize {
+        self.len.wrapping_sub(SIGNATURE_SIZE)
     }
 
-    pub fn message_bytes(&self) -> Option<&[u8]> {
-        let signature_offset = self.signature_offset()?;
-        // Length is checked above; pointer is assumed valid for the view lifetime.
-        Some(unsafe { std::slice::from_raw_parts(self.first_byte, signature_offset) })
+    #[inline(always)]
+    pub fn message_bytes(&self) -> &[u8] {
+        let signature_offset = self.signature_offset();
+        unsafe { std::slice::from_raw_parts(self.first_byte, signature_offset) }
     }
 
-    pub fn signature(&self) -> Option<&[u8; SIGNATURE_SIZE]> {
-        let signature_offset = self.signature_offset()?;
+    #[inline(always)]
+    pub fn signature(&self) -> &[u8; SIGNATURE_SIZE] {
+        let signature_offset = self.signature_offset();
         self.read_array::<SIGNATURE_SIZE>(signature_offset)
     }
 }
@@ -104,25 +113,8 @@ impl TransactionViewMut {
         }
     }
 
-    fn write_array<const N: usize>(&mut self, offset: usize, value: &[u8; N]) -> bool {
-        let end = match offset.checked_add(N) {
-            Some(end) => end,
-            None => return false,
-        };
-        if end > self.len {
-            return false;
-        }
-        // Bounds are checked above; pointer is assumed valid for the view lifetime.
-        unsafe {
-            self.first_byte
-                .add(offset)
-                .cast::<[u8; N]>()
-                .write_unaligned(*value);
-        }
-        true
-    }
-
-    unsafe fn write_array_unchecked<const N: usize>(&mut self, offset: usize, value: &[u8; N]) {
+    #[inline(always)]
+    fn write_array<const N: usize>(&mut self, offset: usize, value: &[u8; N]) {
         unsafe {
             self.first_byte
                 .add(offset)
@@ -131,52 +123,57 @@ impl TransactionViewMut {
         }
     }
 
-    pub fn set_from_pubkey(&mut self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+    #[inline(always)]
+    pub fn set_from_pubkey(&mut self, pubkey: &[u8; PUBKEY_SIZE]) {
         self.write_array::<PUBKEY_SIZE>(FROM_OFFSET, pubkey)
     }
 
-    pub unsafe fn set_from_pubkey_unchecked(&mut self, pubkey: &[u8; PUBKEY_SIZE]) {
-        unsafe { self.write_array_unchecked::<PUBKEY_SIZE>(FROM_OFFSET, pubkey) };
+    #[inline(always)]
+    pub fn set_from_pubkey_unchecked(&mut self, pubkey: &[u8; PUBKEY_SIZE]) {
+        self.write_array::<PUBKEY_SIZE>(FROM_OFFSET, pubkey)
     }
 
-    pub fn set_to_pubkey(&mut self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+    #[inline(always)]
+    pub fn set_to_pubkey(&mut self, pubkey: &[u8; PUBKEY_SIZE]) {
         self.write_array::<PUBKEY_SIZE>(TO_OFFSET, pubkey)
     }
 
-    pub unsafe fn set_to_pubkey_unchecked(&mut self, pubkey: &[u8; PUBKEY_SIZE]) {
-        unsafe { self.write_array_unchecked::<PUBKEY_SIZE>(TO_OFFSET, pubkey) };
+    #[inline(always)]
+    pub fn set_to_pubkey_unchecked(&mut self, pubkey: &[u8; PUBKEY_SIZE]) {
+        self.write_array::<PUBKEY_SIZE>(TO_OFFSET, pubkey)
     }
 
-    pub fn set_priority_fee(&mut self, priority_fee: u64) -> bool {
+    #[inline(always)]
+    pub fn set_priority_fee(&mut self, priority_fee: u64) {
         self.write_array::<8>(PRIORITY_FEE_OFFSET, &priority_fee.to_le_bytes())
     }
 
-    pub unsafe fn set_priority_fee_unchecked(&mut self, priority_fee: u64) {
-        unsafe { self.write_array_unchecked::<8>(PRIORITY_FEE_OFFSET, &priority_fee.to_le_bytes()) };
+    #[inline(always)]
+    pub fn set_priority_fee_unchecked(&mut self, priority_fee: u64) {
+        self.write_array::<8>(PRIORITY_FEE_OFFSET, &priority_fee.to_le_bytes())
     }
 
-    pub fn message_bytes(&self) -> Option<&[u8]> {
-        let signature_offset = self.len.checked_sub(SIGNATURE_SIZE)?;
-        // Length is checked above; pointer is assumed valid for the view lifetime.
-        Some(unsafe { std::slice::from_raw_parts(self.first_byte.cast_const(), signature_offset) })
-    }
-
-    pub unsafe fn message_bytes_unchecked(&self) -> &[u8] {
-        let signature_offset = self.len - SIGNATURE_SIZE;
+    #[inline(always)]
+    pub fn message_bytes(&self) -> &[u8] {
+        let signature_offset = self.len.wrapping_sub(SIGNATURE_SIZE);
         unsafe { std::slice::from_raw_parts(self.first_byte.cast_const(), signature_offset) }
     }
 
-    pub fn set_signature(&mut self, signature: &[u8; SIGNATURE_SIZE]) -> bool {
-        let signature_offset = match self.as_view().signature_offset() {
-            Some(offset) => offset,
-            None => return false,
-        };
-        self.write_array::<SIGNATURE_SIZE>(signature_offset, signature)
+    #[inline(always)]
+    pub fn message_bytes_unchecked(&self) -> &[u8] {
+        self.message_bytes()
     }
 
-    pub unsafe fn set_signature_unchecked(&mut self, signature: &[u8; SIGNATURE_SIZE]) {
+    #[inline(always)]
+    pub fn set_signature(&mut self, signature: &[u8; SIGNATURE_SIZE]) {
         let signature_offset = self.len - SIGNATURE_SIZE;
-        unsafe { self.write_array_unchecked::<SIGNATURE_SIZE>(signature_offset, signature) };
+        self.write_array::<SIGNATURE_SIZE>(signature_offset, signature);
+    }
+
+    #[inline(always)]
+    pub fn set_signature_unchecked(&mut self, signature: &[u8; SIGNATURE_SIZE]) {
+        let signature_offset = self.len.wrapping_sub(SIGNATURE_SIZE);
+        self.write_array::<SIGNATURE_SIZE>(signature_offset, signature);
     }
 }
 
@@ -205,14 +202,12 @@ mod tests {
         let tx_view = TransactionView::from_bytes(&tx_bytes);
 
         assert!(tx_view.len() > SIGNATURE_SIZE);
-        assert_eq!(tx_view.to_pubkey(), Some(to.as_array()));
-        assert_eq!(tx_view.from_pubkey(), Some(from.pubkey().as_array()));
-        assert_eq!(tx_view.priority_fee(), Some(priority_fee_for_counter(0)));
-        assert_eq!(tx_view.compute_unit_limit(), Some(COMPUTE_UNIT_LIMIT));
+        assert_eq!(tx_view.to_pubkey(), to.as_array());
+        assert_eq!(tx_view.from_pubkey(), from.pubkey().as_array());
+        assert_eq!(tx_view.priority_fee(), priority_fee_for_counter(0));
+        assert_eq!(tx_view.compute_unit_limit(), COMPUTE_UNIT_LIMIT);
 
-        let message_bytes = tx_view
-            .message_bytes()
-            .expect("message bytes should exclude trailing signature");
+        let message_bytes = tx_view.message_bytes();
         let expected_signature = from.sign_message(message_bytes);
         let expected_signature_bytes: &[u8; SIGNATURE_SIZE] = expected_signature
             .as_ref()
@@ -220,7 +215,7 @@ mod tests {
             .expect("ed25519 signatures should always be 64 bytes");
         assert_eq!(
             tx_view.signature(),
-            Some(expected_signature_bytes),
+            expected_signature_bytes,
             "trailing 64 bytes should be the message signature"
         );
 

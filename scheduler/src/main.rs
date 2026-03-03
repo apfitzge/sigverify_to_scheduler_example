@@ -35,6 +35,13 @@ struct TransactionPriorityId {
     index: u64,
 }
 
+impl TransactionPriorityId {
+    const MAX: Self = Self {
+        priority: u64::MAX,
+        index: u64::MAX,
+    };
+}
+
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 enum ReceiptBehavior {
@@ -47,10 +54,25 @@ const INPUT_BATCH_SIZE: usize = 64;
 const DISPATCH_BATCH_SIZE_PER_WORKER: usize = 64;
 const QUEUE_CAPACITY_TXS: usize = 500_000;
 const BASE_FEE: u64 = 2_500;
-const MAX_DRAIN_BATCHES: usize = 16 * 1024;
+const MAX_DRAIN_BATCHES: usize = 4 * 1024;
 const MAX_SCHEDULE_DURATION: Duration = Duration::from_millis(1);
 
-type PriorityQueue = BTreeMap<TransactionPriorityId, SigverifySchedulerMessage>;
+#[derive(Clone, Copy)]
+struct TransactionRegion {
+    offset: u64,
+    length: u16,
+}
+
+impl From<&SigverifySchedulerMessage> for TransactionRegion {
+    fn from(value: &SigverifySchedulerMessage) -> Self {
+        Self {
+            offset: value.packet_offset,
+            length: value.packet_length,
+        }
+    }
+}
+
+type PriorityQueue = BTreeMap<TransactionPriorityId, TransactionRegion>;
 
 #[derive(Default)]
 struct SchedulerStats {
@@ -62,8 +84,8 @@ struct SchedulerStats {
 }
 
 struct SchedulerScratch {
-    input_batch: Vec<SigverifySchedulerMessage>,
-    worker_batches: Vec<Vec<(TransactionPriorityId, SigverifySchedulerMessage)>>,
+    input_batch: Vec<TransactionRegion>,
+    worker_batches: Vec<Vec<(TransactionPriorityId, TransactionRegion)>>,
     selected_keys: Vec<TransactionPriorityId>,
 }
 
@@ -177,10 +199,10 @@ fn connect_uds(path: &PathBuf) -> Result<UnixStream, Box<dyn Error>> {
 
 fn transaction_view_from_message(
     allocator: &Allocator,
-    packet: &SigverifySchedulerMessage,
+    region: &TransactionRegion,
 ) -> TransactionView {
-    let packet_ptr = unsafe { allocator.ptr_from_offset(packet.packet_offset as usize) };
-    let packet_len = packet.packet_length as usize;
+    let packet_ptr = unsafe { allocator.ptr_from_offset(region.offset as usize) };
+    let packet_len = region.length as usize;
     let packet_bytes = unsafe { std::slice::from_raw_parts(packet_ptr.as_ptr(), packet_len) };
     TransactionView::from_bytes(packet_bytes)
 }
@@ -208,52 +230,81 @@ fn select_thread_round_robin(
 
 fn handle_received_packet(
     allocator: &Allocator,
-    packet: SigverifySchedulerMessage,
+    region: TransactionRegion,
     priority_queue: &mut PriorityQueue,
     queued_txs: &mut usize,
     next_priority_index: &mut u64,
+    min_key_cache: &mut TransactionPriorityId,
     stats: &mut SchedulerStats,
 ) {
     match RECEIPT_BEHAVIOR {
         ReceiptBehavior::QueueByPriority => {
-            let tx_view = transaction_view_from_message(allocator, &packet);
-            let priority_fee = tx_view.priority_fee().unwrap_or(0);
-            let cu_limit = tx_view.compute_unit_limit().unwrap_or(1).max(1) as u64;
+            let tx_view = transaction_view_from_message(allocator, &region);
+            let priority_fee = tx_view.priority_fee();
+            let cu_limit = tx_view.compute_unit_limit() as u64;
             let priority = BASE_FEE.saturating_add(priority_fee) / cu_limit;
             let priority_id = TransactionPriorityId {
                 priority,
                 index: *next_priority_index,
             };
             *next_priority_index = next_priority_index.wrapping_sub(1);
-
-            if *queued_txs < QUEUE_CAPACITY_TXS {
-                priority_queue.insert(priority_id, packet);
-                *queued_txs += 1;
-                return;
-            }
-
-            let Some(min_key) = priority_queue.first_key_value().map(|(k, _)| *k) else {
-                // Should not happen when queued_txs >= capacity, but keep fallback safe.
-                priority_queue.insert(priority_id, packet);
-                *queued_txs += 1;
-                return;
-            };
-
-            if priority_id > min_key {
-                if let Some(dropped_tx) = priority_queue.remove(&min_key) {
-                    unsafe { allocator.free_offset(dropped_tx.packet_offset as usize) };
-                    stats.packets_dropped_per_sec += 1;
-                }
-                priority_queue.insert(priority_id, packet);
-            } else {
-                unsafe { allocator.free_offset(packet.packet_offset as usize) };
-                stats.packets_dropped_per_sec += 1;
-            }
+            queue_push_with_capacity(
+                allocator,
+                priority_queue,
+                queued_txs,
+                min_key_cache,
+                stats,
+                priority_id,
+                region,
+            );
         }
         ReceiptBehavior::DropAllOnReceipt => {
-            unsafe { allocator.free_offset(packet.packet_offset as usize) };
+            unsafe { allocator.free_offset(region.offset as usize) };
             stats.packets_dropped_per_sec += 1;
         }
+    }
+}
+
+#[inline(never)]
+fn queue_push_with_capacity(
+    allocator: &Allocator,
+    priority_queue: &mut PriorityQueue,
+    queued_txs: &mut usize,
+    min_key_cache: &mut TransactionPriorityId,
+    stats: &mut SchedulerStats,
+    priority_id: TransactionPriorityId,
+    region: TransactionRegion,
+) {
+    if *queued_txs < QUEUE_CAPACITY_TXS {
+        priority_queue.insert(priority_id, region);
+        *queued_txs += 1;
+        if priority_id < *min_key_cache {
+            *min_key_cache = priority_id;
+        }
+        if *queued_txs >= QUEUE_CAPACITY_TXS {
+            *min_key_cache = priority_queue
+                .first_key_value()
+                .map(|(k, _)| *k)
+                .unwrap_or(TransactionPriorityId::MAX);
+        }
+        return;
+    }
+
+    let min_key = *min_key_cache;
+
+    if priority_id > min_key {
+        if let Some(dropped_tx) = priority_queue.remove(&min_key) {
+            unsafe { allocator.free_offset(dropped_tx.offset as usize) };
+            stats.packets_dropped_per_sec += 1;
+        }
+        priority_queue.insert(priority_id, region);
+        *min_key_cache = priority_queue
+            .first_key_value()
+            .map(|(k, _)| *k)
+            .unwrap_or(TransactionPriorityId::MAX);
+    } else {
+        unsafe { allocator.free_offset(region.offset as usize) };
+        stats.packets_dropped_per_sec += 1;
     }
 }
 
@@ -273,23 +324,32 @@ fn drain_input(
         };
         scratch.input_batch.clear();
         for packet in batch_iter {
-            scratch.input_batch.push(packet);
+            scratch.input_batch.push(TransactionRegion::from(&packet));
         }
         if scratch.input_batch.is_empty() {
             break;
         }
         drained_batches += 1;
-        for packet in scratch.input_batch.iter().copied() {
+        stats.packets_seen_per_sec += scratch.input_batch.len() as u64;
+        let mut min_key_cache = if *queued_txs >= QUEUE_CAPACITY_TXS {
+            priority_queue
+                .first_key_value()
+                .map(|(k, _)| *k)
+                .unwrap_or(TransactionPriorityId::MAX)
+        } else {
+            TransactionPriorityId::MAX
+        };
+        for region in scratch.input_batch.drain(..) {
             handle_received_packet(
                 allocator,
-                packet,
+                region,
                 priority_queue,
                 queued_txs,
                 next_priority_index,
+                &mut min_key_cache,
                 stats,
             );
         }
-        stats.packets_seen_per_sec += scratch.input_batch.len() as u64;
     }
 }
 
@@ -358,13 +418,13 @@ fn schedule_queued(
         }
     }
 
-    for (worker_index, batch) in scratch.worker_batches.iter().enumerate() {
+    for (worker_index, batch) in scratch.worker_batches.iter_mut().enumerate() {
         if batch.is_empty() {
             continue;
         }
 
         if Instant::now() >= schedule_deadline {
-            for (priority_id, tx) in batch.iter().copied() {
+            for (priority_id, tx) in batch.drain(..) {
                 let tx_view = transaction_view_from_message(allocator, &tx);
                 thread_aware_locks.unlock_accounts(
                     tx_view.write_locks(),
@@ -393,7 +453,7 @@ fn schedule_queued(
         };
 
         let Some(alloc_ptr) = alloc_ptr else {
-            for (priority_id, tx) in batch.iter().copied() {
+            for (priority_id, tx) in batch.drain(..) {
                 let tx_view = transaction_view_from_message(allocator, &tx);
                 thread_aware_locks.unlock_accounts(
                     tx_view.write_locks(),
@@ -410,8 +470,8 @@ fn schedule_queued(
         for (i, (_, packet)) in batch.iter().enumerate() {
             unsafe {
                 tx_items.add(i).write(TransactionItem {
-                    transaction_offset: packet.packet_offset,
-                    transaction_length: packet.packet_length,
+                    transaction_offset: packet.offset,
+                    transaction_length: packet.length,
                 });
             }
         }
