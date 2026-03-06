@@ -640,6 +640,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
         drain_core_status_queue(&core_scheduler_status_queue, &mut latest_core_status);
+        let is_leader = latest_core_status
+            .map(|status| status.leader_status != 0)
+            .unwrap_or(false);
         if let Some(status) = latest_core_status {
             match observed_status_slot {
                 None => observed_status_slot = Some(status.slot),
@@ -658,16 +661,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut scratch,
             &mut stats,
         );
-        schedule_queued(
-            &allocator,
-            num_workers,
-            &mut priority_queue,
-            &mut thread_aware_locks,
-            &mut round_robin_worker,
-            &mut scheduler_to_worker_queues,
-            &mut scratch,
-            &mut stats,
-        );
+        if is_leader {
+            schedule_queued(
+                &allocator,
+                num_workers,
+                &mut priority_queue,
+                &mut thread_aware_locks,
+                &mut round_robin_worker,
+                &mut scheduler_to_worker_queues,
+                &mut scratch,
+                &mut stats,
+            );
+        }
         process_worker_responses(
             &allocator,
             &mut worker_to_scheduler_queues,
