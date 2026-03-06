@@ -51,26 +51,36 @@ impl<T> SchedulerWorkerQueueSet<T> {
 }
 
 impl AllocatorRegion {
-    pub fn create(allocator_file_size: usize) -> Result<Self, Box<dyn Error>> {
-        const ALLOCATOR_MEMFD_NAME: &str = "core-allocator";
-        const ALLOCATOR_MIN_WORKERS: u32 = 128;
-        const ALLOCATOR_SLAB_SIZE: u32 = 2 * 1024 * 1024;
-
-        let file = create_memfd(ALLOCATOR_MEMFD_NAME)?;
-        let allocator = unsafe {
-            Allocator::create(
-                &file,
-                allocator_file_size,
-                ALLOCATOR_MIN_WORKERS,
-                ALLOCATOR_SLAB_SIZE,
-            )?
-        };
-
-        Ok(Self {
-            file,
-            _allocator: allocator,
-        })
+    pub fn create_tpu(allocator_file_size: usize) -> Result<Self, Box<dyn Error>> {
+        create_allocator_region("core-tpu-allocator", allocator_file_size)
     }
+
+    pub fn create_tvu(allocator_file_size: usize) -> Result<Self, Box<dyn Error>> {
+        create_allocator_region("core-tvu-allocator", allocator_file_size)
+    }
+}
+
+fn create_allocator_region(
+    memfd_name: &str,
+    allocator_file_size: usize,
+) -> Result<AllocatorRegion, Box<dyn Error>> {
+    const ALLOCATOR_MIN_WORKERS: u32 = 128;
+    const ALLOCATOR_SLAB_SIZE: u32 = 2 * 1024 * 1024;
+
+    let file = create_memfd(memfd_name)?;
+    let allocator = unsafe {
+        Allocator::create(
+            &file,
+            allocator_file_size,
+            ALLOCATOR_MIN_WORKERS,
+            ALLOCATOR_SLAB_SIZE,
+        )?
+    };
+
+    Ok(AllocatorRegion {
+        file,
+        _allocator: allocator,
+    })
 }
 
 impl IngressSigverifyQueueRegion {

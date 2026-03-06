@@ -22,7 +22,9 @@ use std::time::Instant;
 #[derive(Debug, Deserialize)]
 struct Config {
     uds_path: PathBuf,
-    allocator_size: usize,
+    #[serde(alias = "allocator_size")]
+    tpu_allocator_size: usize,
+    tvu_allocator_size: usize,
     ingress: IngressConfig,
     sigverify: SigverifyConfig,
     #[serde(alias = "scheduelr")]
@@ -86,7 +88,8 @@ struct ProcessLaunchConfig {
 
 struct GenerationResources {
     uds_listener: UdsListenerGuard,
-    allocator_region: AllocatorRegion,
+    tpu_allocator_region: AllocatorRegion,
+    tvu_allocator_region: AllocatorRegion,
     ingress_sigverify_queue_region: IngressSigverifyQueueRegion,
     sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion,
     core_scheduler_status_queue_region: CoreSchedulerStatusQueueRegion,
@@ -187,6 +190,7 @@ fn run_generation(
             .core_scheduler_status_queue_region
             .file
             .as_raw_fd(),
+        resources.tvu_allocator_region.file.as_raw_fd(),
         Arc::clone(&core_status_shutdown),
     )?;
 
@@ -195,7 +199,7 @@ fn run_generation(
         dispatch_initial_fds(
             resources.uds_listener.listener(),
             &mut processes,
-            resources.allocator_region.file.as_raw_fd(),
+            resources.tpu_allocator_region.file.as_raw_fd(),
             resources.ingress_sigverify_queue_region.file.as_raw_fd(),
             resources.sigverify_scheduler_queue_region.file.as_raw_fd(),
             resources
@@ -234,7 +238,8 @@ fn run_generation(
 fn create_generation_resources(config: &Config) -> Result<GenerationResources, Box<dyn Error>> {
     Ok(GenerationResources {
         uds_listener: UdsListenerGuard::bind(&config.uds_path)?,
-        allocator_region: AllocatorRegion::create(config.allocator_size)?,
+        tpu_allocator_region: AllocatorRegion::create_tpu(config.tpu_allocator_size)?,
+        tvu_allocator_region: AllocatorRegion::create_tvu(config.tvu_allocator_size)?,
         ingress_sigverify_queue_region: IngressSigverifyQueueRegion::create(
             config.ingress.output_queue_size,
         )?,

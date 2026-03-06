@@ -66,6 +66,12 @@ pub fn build_transfer_template(
     Ok(TransferTemplate { serialized_tx })
 }
 
+pub fn build_default_transfer_template() -> Result<TransferTemplate, Box<dyn std::error::Error>> {
+    let from_keypair = Keypair::new();
+    let recent_blockhash = Hash::new_from_array([7u8; 32]);
+    build_transfer_template(&from_keypair, destination_address(0), &recent_blockhash)
+}
+
 pub fn priority_fee_for_counter(counter: u64) -> u64 {
     counter.rotate_left(PRIORITY_FEE_ROTATE_BITS) ^ counter ^ PRIORITY_FEE_XOR_MASK
 }
