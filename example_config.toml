@@ -3,7 +3,7 @@ uds_path = "/tmp/orchestrator.sock"
 allocator_size = 32212254720
 
 [ingress]
-capture_stdio = true
+capture_stdio = false
 output_queue_size = 8388608
 core_affinity_mask = "0xF"
 
@@ -12,7 +12,7 @@ binary = "./target/release-with-debug/ingress"
 config_path = "./example_ingress_config.toml"
 
 [sigverify]
-capture_stdio = true
+capture_stdio = false
 output_queue_size = 8388608
 core_affinity_mask = "0x1FFFFFE0000"
 
@@ -21,7 +21,7 @@ binary = "./target/release-with-debug/sigverify"
 config_path = "./example_sigverify_config.toml"
 
 [scheduler]
-capture_stdio = true
+capture_stdio = false
 output_queue_size = 4096
 response_queue_size = 4096
 core_affinity_mask = "0x20000000000"

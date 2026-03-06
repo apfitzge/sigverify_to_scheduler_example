@@ -1,10 +1,11 @@
 use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
 use shaq::mpmc::Producer as MpmcProducer;
-use shaq::spsc::Producer as SpscProducer;
+use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::CoreSchedulerStatusMessage;
-use slot_verification_types::{SLOT_LENGTH, SlotVerificationMessage};
+use slot_verification_types::{SLOT_LENGTH, SlotReplayCompleteMessage, SlotVerificationMessage};
 use std::cmp;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -16,7 +17,7 @@ use transaction_generator::build_default_transfer_template;
 
 const PREPARED_TXS_PER_NON_LEADER_SLOT: usize = 16 * 1024;
 const SLOT_DURATION_MS: u128 = 400;
-const PUSH_INTERVAL: Duration = Duration::from_millis(100);
+const STATUS_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(20);
 
 struct SenderRuntime {
     status_queue: MpmcProducer<CoreSchedulerStatusMessage>,
@@ -33,12 +34,14 @@ pub fn spawn_core_scheduler_status_sender(
     allocator_fd: RawFd,
     ingress_sigverify_queue_fd: RawFd,
     slot_verification_queue_fd: RawFd,
+    slot_replay_complete_queue_fd: RawFd,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, Box<dyn Error>> {
     let status_queue_fd = dup_fd(core_scheduler_status_queue_fd)?;
     let allocator_fd = dup_fd(allocator_fd)?;
     let ingress_sigverify_queue_fd = dup_fd(ingress_sigverify_queue_fd)?;
     let slot_verification_queue_fd = dup_fd(slot_verification_queue_fd)?;
+    let slot_replay_complete_queue_fd = dup_fd(slot_replay_complete_queue_fd)?;
     let handle = std::thread::spawn(move || {
         let mut runtime = create_runtime(
             status_queue_fd,
@@ -46,7 +49,15 @@ pub fn spawn_core_scheduler_status_sender(
             ingress_sigverify_queue_fd,
             slot_verification_queue_fd,
         );
+        let slot_replay_complete_queue_file = File::from(slot_replay_complete_queue_fd);
+        let mut slot_replay_complete_queue = unsafe {
+            SpscConsumer::<SlotReplayCompleteMessage>::join(&slot_replay_complete_queue_file)
+        }
+        .expect("core status sender failed to join slot-replay-complete queue");
+        let mut slot_send_started_at: HashMap<u64, Instant> = HashMap::new();
         let start = Instant::now();
+        let mut last_status_sent_slot: Option<u64> = None;
+        let mut last_status_sent_at = Instant::now() - STATUS_PUSH_MIN_INTERVAL;
 
         while !shutdown_requested.load(Ordering::Relaxed) {
             let status = current_status(start);
@@ -62,22 +73,67 @@ pub fn spawn_core_scheduler_status_sender(
                 if !runtime.prepared_offsets.is_empty()
                     && flush_prepared_to_sigverify(&mut runtime, slot)
                 {
+                    println!(
+                        "[CORE] replay_sent: slot={}, txs={}",
+                        slot,
+                        runtime.prepared_offsets.len()
+                    );
                     publish_slot_length(&mut runtime, slot);
+                    slot_send_started_at.insert(slot, Instant::now());
                     runtime.prepared_offsets.clear();
                 } else {
+                    println!(
+                        "[CORE] replay_send_failed: slot={}, prepared_txs={}",
+                        slot,
+                        runtime.prepared_offsets.len()
+                    );
                     reset_prepared(&mut runtime);
                 }
             }
 
-            let _ = runtime.status_queue.try_write_slice(&[status]);
-
-            std::thread::sleep(PUSH_INTERVAL);
+            consume_slot_replay_complete(
+                &mut slot_replay_complete_queue,
+                &mut slot_send_started_at,
+            );
+            let now = Instant::now();
+            let should_send_status = last_status_sent_slot != Some(slot)
+                || now.duration_since(last_status_sent_at) >= STATUS_PUSH_MIN_INTERVAL;
+            if should_send_status {
+                let _ = runtime.status_queue.try_write_slice(&[status]);
+                last_status_sent_slot = Some(slot);
+                last_status_sent_at = now;
+            } else {
+                std::hint::spin_loop();
+            }
         }
 
         reset_prepared(&mut runtime);
     });
 
     Ok(handle)
+}
+
+fn consume_slot_replay_complete(
+    slot_replay_complete_queue: &mut SpscConsumer<SlotReplayCompleteMessage>,
+    slot_send_started_at: &mut HashMap<u64, Instant>,
+) {
+    slot_replay_complete_queue.sync();
+    let mut consumed_any = false;
+    while let Some(message_ref) = slot_replay_complete_queue.try_read() {
+        let message = *message_ref;
+        consumed_any = true;
+        let elapsed_ms = slot_send_started_at
+            .remove(&message.slot)
+            .map(|started| started.elapsed().as_millis())
+            .unwrap_or(0);
+        println!(
+            "[CORE] replay_complete: slot={}, status={}, send_to_complete_ms={}",
+            message.slot, message.status, elapsed_ms
+        );
+    }
+    if consumed_any {
+        slot_replay_complete_queue.finalize();
+    }
 }
 
 fn create_runtime(

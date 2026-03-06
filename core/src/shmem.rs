@@ -4,7 +4,7 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
 use shaq::mpmc::{Producer as MpmcProducer, minimum_file_size as mpmc_minimum_file_size};
 use shaq::spsc::{Producer as SpscProducer, minimum_file_size as spsc_minimum_file_size};
 use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
-use slot_verification_types::SlotVerificationMessage;
+use slot_verification_types::{SlotReplayCompleteMessage, SlotVerificationMessage};
 use std::error::Error;
 use std::ffi::CString;
 use std::fs::File;
@@ -33,6 +33,11 @@ pub struct CoreSchedulerStatusQueueRegion {
 pub struct SlotVerificationQueueRegion {
     pub file: File,
     _producer: SpscProducer<SlotVerificationMessage>,
+}
+
+pub struct SlotReplayCompleteQueueRegion {
+    pub file: File,
+    _producer: SpscProducer<SlotReplayCompleteMessage>,
 }
 
 pub struct SchedulerWorkerQueueSet<T> {
@@ -149,6 +154,26 @@ impl SlotVerificationQueueRegion {
         let file = create_memfd(SLOT_VERIFICATION_QUEUE_MEMFD_NAME)?;
         let producer =
             unsafe { SpscProducer::<SlotVerificationMessage>::create(&file, file_size_bytes)? };
+
+        Ok(Self {
+            file,
+            _producer: producer,
+        })
+    }
+}
+
+impl SlotReplayCompleteQueueRegion {
+    pub fn create(requested_elements: usize) -> Result<Self, Box<dyn Error>> {
+        const SLOT_REPLAY_COMPLETE_QUEUE_MEMFD_NAME: &str = "core-slot-replay-complete-spsc";
+
+        let capacity_elements =
+            normalize_queue_capacity(requested_elements, "scheduler.output_queue_size")?;
+        let file_size_bytes =
+            spsc_minimum_file_size::<SlotReplayCompleteMessage>(capacity_elements);
+
+        let file = create_memfd(SLOT_REPLAY_COMPLETE_QUEUE_MEMFD_NAME)?;
+        let producer =
+            unsafe { SpscProducer::<SlotReplayCompleteMessage>::create(&file, file_size_bytes)? };
 
         Ok(Self {
             file,

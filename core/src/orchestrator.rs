@@ -6,7 +6,8 @@ use crate::process::{
 };
 use crate::shmem::{
     AllocatorRegion, CoreSchedulerStatusQueueRegion, IngressSigverifyQueueRegion,
-    SchedulerWorkerQueueSet, SigverifySchedulerQueueRegion, SlotVerificationQueueRegion,
+    SchedulerWorkerQueueSet, SigverifySchedulerQueueRegion, SlotReplayCompleteQueueRegion,
+    SlotVerificationQueueRegion,
 };
 use crate::uds::{UdsListenerGuard, dispatch_initial_fds};
 use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
@@ -92,6 +93,7 @@ struct GenerationResources {
     sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion,
     core_scheduler_status_queue_region: CoreSchedulerStatusQueueRegion,
     slot_verification_queue_region: SlotVerificationQueueRegion,
+    slot_replay_complete_queue_region: SlotReplayCompleteQueueRegion,
     scheduler_to_worker_queues: SchedulerWorkerQueueSet<SchedulerToWorkerMessage>,
     worker_to_scheduler_queues: SchedulerWorkerQueueSet<WorkerToSchdulerMessage>,
 }
@@ -192,6 +194,7 @@ fn run_generation(
         resources.allocator_region.file.as_raw_fd(),
         resources.ingress_sigverify_queue_region.file.as_raw_fd(),
         resources.slot_verification_queue_region.file.as_raw_fd(),
+        resources.slot_replay_complete_queue_region.file.as_raw_fd(),
         Arc::clone(&core_status_shutdown),
     )?;
 
@@ -208,6 +211,7 @@ fn run_generation(
                 .file
                 .as_raw_fd(),
             resources.slot_verification_queue_region.file.as_raw_fd(),
+            resources.slot_replay_complete_queue_region.file.as_raw_fd(),
             &scheduler_to_worker_queue_fds,
             &worker_to_scheduler_queue_fds,
             config.workers.num_workers,
@@ -251,6 +255,9 @@ fn create_generation_resources(config: &Config) -> Result<GenerationResources, B
             config.scheduler.output_queue_size,
         )?,
         slot_verification_queue_region: SlotVerificationQueueRegion::create(
+            config.scheduler.output_queue_size,
+        )?,
+        slot_replay_complete_queue_region: SlotReplayCompleteQueueRegion::create(
             config.scheduler.output_queue_size,
         )?,
         scheduler_to_worker_queues:

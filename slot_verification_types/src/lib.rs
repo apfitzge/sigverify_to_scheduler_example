@@ -13,3 +13,10 @@ pub struct SlotVerificationMessage {
 ///
 /// [`SlotVerificationMessage::data`] will have the number of transactions.
 pub const SLOT_LENGTH: u8 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SlotReplayCompleteMessage {
+    pub slot: u64,
+    pub status: u16,
+}

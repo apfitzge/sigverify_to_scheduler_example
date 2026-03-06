@@ -1,4 +1,4 @@
-cadence_interval_ns = 1
+cadence_interval_ns = 2560000
 num_threads = 4
 keypair_pool_size = 64
 max_outstanding_allocation_bytes = 17179869184

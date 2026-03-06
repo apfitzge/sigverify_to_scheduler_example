@@ -7,9 +7,9 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerTo
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
-use slot_verification_types::{SLOT_LENGTH, SlotVerificationMessage};
+use slot_verification_types::{SLOT_LENGTH, SlotReplayCompleteMessage, SlotVerificationMessage};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::mem::size_of;
@@ -202,7 +202,7 @@ fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error
         }
     }
 
-    let expected_fds = 4 + num_workers + num_workers;
+    let expected_fds = 5 + num_workers + num_workers;
     if fds.len() < expected_fds {
         return Err(format!(
             "expected at least {expected_fds} fds for num_workers={num_workers}, got {}",
@@ -859,6 +859,31 @@ fn drain_slot_verification_queue(
     }
 }
 
+fn maybe_send_replay_complete(
+    slot_replay_complete_queue: &mut SpscProducer<SlotReplayCompleteMessage>,
+    replay_slot_progress: &BTreeMap<u64, ReplaySlotProgress>,
+    completion_sent_slots: &mut HashSet<u64>,
+) {
+    for (&slot, progress) in replay_slot_progress {
+        let Some(expected) = progress.expected_txs else {
+            continue;
+        };
+        if progress.completed_txs < expected {
+            continue;
+        }
+        if completion_sent_slots.contains(&slot) {
+            continue;
+        }
+
+        slot_replay_complete_queue.sync();
+        let message = SlotReplayCompleteMessage { slot, status: 0 };
+        if slot_replay_complete_queue.try_write(message).is_ok() {
+            slot_replay_complete_queue.commit();
+            completion_sent_slots.insert(slot);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
     let _ = args.config.as_ref();
@@ -870,6 +895,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sigverify_scheduler_queue_file = File::from(fds.remove(0));
     let core_scheduler_status_queue_file = File::from(fds.remove(0));
     let slot_verification_queue_file = File::from(fds.remove(0));
+    let slot_replay_complete_queue_file = File::from(fds.remove(0));
     let scheduler_to_worker_files: Vec<File> = fds.drain(0..num_workers).map(File::from).collect();
     let worker_to_scheduler_files: Vec<File> = fds.into_iter().map(File::from).collect();
 
@@ -882,6 +908,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut slot_verification_queue =
         unsafe { SpscConsumer::<SlotVerificationMessage>::join(&slot_verification_queue_file)? };
+    let mut slot_replay_complete_queue = unsafe {
+        SpscProducer::<SlotReplayCompleteMessage>::join(&slot_replay_complete_queue_file)?
+    };
     let mut scheduler_to_worker_queues: Vec<SpscProducer<SchedulerToWorkerMessage>> =
         scheduler_to_worker_files
             .iter()
@@ -901,6 +930,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut priority_queue: PriorityQueue = BinaryHeap::with_capacity(QUEUE_CAPACITY_TXS);
     let mut replay_slot_queues: ReplaySlotQueues = BTreeMap::new();
     let mut replay_slot_progress: BTreeMap<u64, ReplaySlotProgress> = BTreeMap::new();
+    let mut completion_sent_slots: HashSet<u64> = HashSet::new();
     let mut next_priority_index: u64 = u64::MAX;
     let mut thread_aware_locks = ThreadAwareAccountLocks::new(num_workers);
     let mut scratch = SchedulerScratch::new(num_workers);
@@ -928,6 +958,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             .remove(&previous_slot)
                             .unwrap_or_default(),
                     );
+                    completion_sent_slots.remove(&previous_slot);
                     observed_status_slot = Some(status.slot);
                 }
                 Some(_) => {}
@@ -971,6 +1002,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut thread_aware_locks,
             &mut stats,
             &mut replay_slot_progress,
+        );
+        maybe_send_replay_complete(
+            &mut slot_replay_complete_queue,
+            &replay_slot_progress,
+            &mut completion_sent_slots,
         );
         std::hint::spin_loop();
     }
