@@ -135,26 +135,18 @@ fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
 }
 
 fn verify_packet_signature(packet_bytes: &[u8]) -> bool {
-    // let tx_view = TransactionView::from_bytes(packet_bytes);
-    // let Some(pubkey_bytes) = tx_view.from_pubkey() else {
-    //     return false;
-    // };
-    // let verifying_key = match VerifyingKey::from_bytes(pubkey_bytes) {
-    //     Ok(key) => key,
-    //     Err(_) => return false,
-    // };
-
-    // let Some(signature_bytes) = tx_view.signature() else {
-    //     return false;
-    // };
-    // let signature = Signature::from_bytes(signature_bytes);
-    // let Some(message_bytes) = tx_view.message_bytes() else {
-    //     return false;
-    // };
-    // verifying_key
-    //     .verify_strict(message_bytes, &signature)
-    //     .is_ok()
-    true
+    let tx_view = TransactionView::from_bytes(packet_bytes);
+    let pubkey_bytes = tx_view.from_pubkey();
+    let verifying_key = match VerifyingKey::from_bytes(pubkey_bytes) {
+        Ok(key) => key,
+        Err(_) => return false,
+    };
+    let signature_bytes = tx_view.signature();
+    let signature = Signature::from_bytes(signature_bytes);
+    let message_bytes = tx_view.message_bytes();
+    verifying_key
+        .verify_strict(message_bytes, &signature)
+        .is_ok()
 }
 
 fn run_sigverify_thread(

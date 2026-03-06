@@ -1,9 +1,6 @@
 use affinity::{get_allowed_cpu_ids, pin_current_thread_to_cpu, select_worker_cpu_ids};
 use clap::Parser;
 use ingress_sigverify_types::IngressSigverifyMessage;
-use transaction_view::{
-    FROM_OFFSET, SIGNATURE_SIZE, TO_OFFSET, TransactionView, TransactionViewMut,
-};
 use rts_alloc::Allocator;
 use serde::Deserialize;
 use shaq::mpmc::Producer as MpmcProducer;
@@ -24,6 +21,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use transaction_view::{
+    FROM_OFFSET, SIGNATURE_SIZE, TO_OFFSET, TransactionView, TransactionViewMut,
+};
 
 const COMPUTE_UNIT_LIMIT: u32 = 150;
 const PRIORITY_FEE_XOR_MASK: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -262,7 +262,7 @@ fn run_ingress_thread(
 
                 let mut tx_view = TransactionViewMut::from_bytes(tx_slice);
                 let compute_unit_price = priority_fee_for_counter(next_destination);
-                let message_slice = unsafe {
+                let message_slice = {
                     tx_view.set_from_pubkey_unchecked(from_keypair.pubkey().as_array());
                     tx_view.set_to_pubkey_unchecked(destination.as_array());
                     tx_view.set_priority_fee_unchecked(compute_unit_price);
@@ -271,7 +271,7 @@ fn run_ingress_thread(
                 let signature = from_keypair.sign_message(message_slice);
                 let signature_bytes: &[u8; SIGNATURE_SIZE] =
                     unsafe { &*(signature.as_ref().as_ptr().cast::<[u8; SIGNATURE_SIZE]>()) };
-                unsafe { tx_view.set_signature_unchecked(signature_bytes) };
+                tx_view.set_signature_unchecked(signature_bytes);
 
                 generated_batch_payloads.push(tx_slice.to_vec());
 
