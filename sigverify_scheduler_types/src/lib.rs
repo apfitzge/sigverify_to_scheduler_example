@@ -15,6 +15,8 @@ pub struct SigverifySchedulerMessage {
     pub packet_offset: u64,
     /// Length of packet in allocator region.
     pub packet_length: u16,
+    /// Optional slot tag for this packet. `u64::MAX` means unset.
+    pub slot: u64,
 }
 
 #[repr(C)]

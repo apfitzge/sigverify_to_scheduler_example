@@ -238,6 +238,7 @@ fn run_ingress_thread(
                     src_addr: [0u8; 16],
                     packet_offset: offset as u64,
                     packet_length: packet_length as u16,
+                    slot: u64::MAX,
                 });
                 allocated_ptrs.push(ptr);
             }
@@ -281,6 +282,7 @@ fn run_ingress_thread(
                     src_addr: [0u8; 16],
                     packet_offset: offset as u64,
                     packet_length: packet_length as u16,
+                    slot: u64::MAX,
                 });
                 allocated_ptrs.push(ptr);
             }
