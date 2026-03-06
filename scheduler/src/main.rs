@@ -6,10 +6,14 @@ use rts_alloc::Allocator;
 use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerToSchdulerMessage};
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
-use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
-use slot_verification_types::{SLOT_LENGTH, SlotReplayCompleteMessage, SlotVerificationMessage};
+use sigverify_scheduler_types::{
+    CoreSchedulerStatusMessage, SIGVERIFY_FAILED_SIGNATURE, SigverifySchedulerMessage,
+};
+use slot_verification_types::{
+    SLOT_DUMP, SLOT_LENGTH, SlotReplayCompleteMessage, SlotVerificationMessage,
+};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::error::Error;
 use std::fs::File;
 use std::mem::size_of;
@@ -140,6 +144,27 @@ struct ReplaySlotProgress {
     seen_txs: u64,
     scheduled_txs: u64,
     completed_txs: u64,
+    completion_status: Option<u16>,
+    completion_sent: bool,
+}
+
+fn terminate_replay_slot(
+    allocator: &Allocator,
+    replay_slot_queues: &mut ReplaySlotQueues,
+    replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
+    slot: u64,
+    status: u16,
+) {
+    if let Some(queued) = replay_slot_queues.remove(&slot) {
+        for region in queued.into_values() {
+            unsafe { allocator.free_offset(region.offset as usize) };
+        }
+    }
+    let progress = replay_slot_progress.entry(slot).or_default();
+    progress.completion_status = Some(match progress.completion_status {
+        Some(existing) => existing.max(status),
+        None => status,
+    });
 }
 
 fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error>> {
@@ -357,14 +382,31 @@ fn drain_input(
             stats.packets_seen_per_slot += 1;
             stats.seen_message_bytes_per_slot += packet.packet_length as u64;
             if packet.slot != u64::MAX {
-                replay_slot_progress
-                    .entry(packet.slot)
-                    .or_default()
-                    .seen_txs += 1;
-                replay_slot_queues
-                    .entry(packet.slot)
-                    .or_default()
-                    .insert(packet.index, TransactionRegion::from(&packet));
+                if (packet.flags & SIGVERIFY_FAILED_SIGNATURE) != 0 {
+                    // Signature verification failed in sigverify for replay traffic.
+                    // Stop scheduling this slot and only drain in-flight work.
+                    terminate_replay_slot(
+                        allocator,
+                        replay_slot_queues,
+                        replay_slot_progress,
+                        packet.slot,
+                        2,
+                    );
+                    unsafe { allocator.free_offset(packet.packet_offset as usize) };
+                    stats.packets_dropped_per_slot += 1;
+                    continue;
+                }
+                let progress = replay_slot_progress.entry(packet.slot).or_default();
+                if progress.completion_status.is_some() {
+                    unsafe { allocator.free_offset(packet.packet_offset as usize) };
+                    stats.packets_dropped_per_slot += 1;
+                } else {
+                    progress.seen_txs += 1;
+                    replay_slot_queues
+                        .entry(packet.slot)
+                        .or_default()
+                        .insert(packet.index, TransactionRegion::from(&packet));
+                }
             } else {
                 scratch.input_batch.push(TransactionRegion::from(&packet));
             }
@@ -840,6 +882,8 @@ fn drain_core_status_queue(
 
 fn drain_slot_verification_queue(
     slot_verification_queue: &mut SpscConsumer<SlotVerificationMessage>,
+    allocator: &Allocator,
+    replay_slot_queues: &mut ReplaySlotQueues,
     replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
 ) {
     slot_verification_queue.sync();
@@ -852,6 +896,14 @@ fn drain_slot_verification_queue(
                 .entry(message.slot)
                 .or_default()
                 .expected_txs = Some(message.data);
+        } else if message.message_kind == SLOT_DUMP {
+            terminate_replay_slot(
+                allocator,
+                replay_slot_queues,
+                replay_slot_progress,
+                message.slot,
+                1,
+            );
         }
     }
     if consumed_any {
@@ -861,25 +913,30 @@ fn drain_slot_verification_queue(
 
 fn maybe_send_replay_complete(
     slot_replay_complete_queue: &mut SpscProducer<SlotReplayCompleteMessage>,
-    replay_slot_progress: &BTreeMap<u64, ReplaySlotProgress>,
-    completion_sent_slots: &mut HashSet<u64>,
+    replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
 ) {
-    for (&slot, progress) in replay_slot_progress {
-        let Some(expected) = progress.expected_txs else {
-            continue;
-        };
-        if progress.completed_txs < expected {
-            continue;
-        }
-        if completion_sent_slots.contains(&slot) {
+    for (&slot, progress) in replay_slot_progress.iter_mut() {
+        if progress.completion_sent {
             continue;
         }
 
+        let maybe_status = if let Some(status) = progress.completion_status {
+            (progress.completed_txs >= progress.scheduled_txs).then_some(status)
+        } else {
+            let Some(expected) = progress.expected_txs else {
+                continue;
+            };
+            (progress.completed_txs >= expected).then_some(0u16)
+        };
+        let Some(status) = maybe_status else {
+            continue;
+        };
+
         slot_replay_complete_queue.sync();
-        let message = SlotReplayCompleteMessage { slot, status: 0 };
+        let message = SlotReplayCompleteMessage { slot, status };
         if slot_replay_complete_queue.try_write(message).is_ok() {
             slot_replay_complete_queue.commit();
-            completion_sent_slots.insert(slot);
+            progress.completion_sent = true;
         }
     }
 }
@@ -930,7 +987,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut priority_queue: PriorityQueue = BinaryHeap::with_capacity(QUEUE_CAPACITY_TXS);
     let mut replay_slot_queues: ReplaySlotQueues = BTreeMap::new();
     let mut replay_slot_progress: BTreeMap<u64, ReplaySlotProgress> = BTreeMap::new();
-    let mut completion_sent_slots: HashSet<u64> = HashSet::new();
     let mut next_priority_index: u64 = u64::MAX;
     let mut thread_aware_locks = ThreadAwareAccountLocks::new(num_workers);
     let mut scratch = SchedulerScratch::new(num_workers);
@@ -940,7 +996,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
         drain_core_status_queue(&core_scheduler_status_queue, &mut latest_core_status);
-        drain_slot_verification_queue(&mut slot_verification_queue, &mut replay_slot_progress);
+        drain_slot_verification_queue(
+            &mut slot_verification_queue,
+            &allocator,
+            &mut replay_slot_queues,
+            &mut replay_slot_progress,
+        );
         let is_leader = latest_core_status
             .map(|status| status.leader_status != 0)
             .unwrap_or(false);
@@ -955,10 +1016,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         &mut stats,
                         previous_slot,
                         replay_slot_progress
-                            .remove(&previous_slot)
+                            .get(&previous_slot)
+                            .copied()
                             .unwrap_or_default(),
                     );
-                    completion_sent_slots.remove(&previous_slot);
                     observed_status_slot = Some(status.slot);
                 }
                 Some(_) => {}
@@ -1003,11 +1064,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut stats,
             &mut replay_slot_progress,
         );
-        maybe_send_replay_complete(
-            &mut slot_replay_complete_queue,
-            &replay_slot_progress,
-            &mut completion_sent_slots,
-        );
+        maybe_send_replay_complete(&mut slot_replay_complete_queue, &mut replay_slot_progress);
         std::hint::spin_loop();
     }
     Ok(())

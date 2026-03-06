@@ -28,3 +28,8 @@ pub struct CoreSchedulerStatusMessage {
     pub percent: u8,
     pub leader_status: u8,
 }
+
+/// [`SigverifySchedulerMessage::flags`] bit indicating sigverify rejected the
+/// transaction's signature. This is only propagated for replay traffic so
+/// scheduler can terminate that slot.
+pub const SIGVERIFY_FAILED_SIGNATURE: u8 = 1 << 0;

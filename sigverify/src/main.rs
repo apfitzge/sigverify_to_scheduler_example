@@ -5,7 +5,7 @@ use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::FreeOnlyAllocator;
 use serde::Deserialize;
 use shaq::mpmc::{Consumer as MpmcConsumer, Producer as MpmcProducer};
-use sigverify_scheduler_types::SigverifySchedulerMessage;
+use sigverify_scheduler_types::{SIGVERIFY_FAILED_SIGNATURE, SigverifySchedulerMessage};
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -170,8 +170,19 @@ fn process_ingress_batch(
         let verified = verify_packet_signature(packet_bytes);
 
         if !verified {
-            unsafe { allocator.free_offset(message.packet_offset as usize) };
             rejected_txs.fetch_add(1, Ordering::Relaxed);
+            if must_send {
+                outgoing_batch.push(SigverifySchedulerMessage {
+                    flags: message.flags | SIGVERIFY_FAILED_SIGNATURE,
+                    src_addr: message.src_addr,
+                    packet_offset: message.packet_offset,
+                    packet_length: message.packet_length,
+                    slot: message.slot,
+                    index: message.index,
+                });
+            } else {
+                unsafe { allocator.free_offset(message.packet_offset as usize) };
+            }
             continue;
         }
 

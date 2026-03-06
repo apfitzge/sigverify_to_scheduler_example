@@ -3,7 +3,9 @@ use rts_alloc::Allocator;
 use shaq::mpmc::Producer as MpmcProducer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::CoreSchedulerStatusMessage;
-use slot_verification_types::{SLOT_LENGTH, SlotReplayCompleteMessage, SlotVerificationMessage};
+use slot_verification_types::{
+    SLOT_DUMP, SLOT_LENGTH, SlotReplayCompleteMessage, SlotVerificationMessage,
+};
 use std::cmp::min;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -19,6 +21,9 @@ const PREPARED_TXS_PER_NON_LEADER_SLOT: usize = 16 * 1024;
 const REPLAY_SEND_CHUNK_SIZE: usize = 256;
 const SLOT_DURATION_MS: u128 = 400;
 const STATUS_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(20);
+const SLOT_DUMP_INTERVAL: u64 = 16;
+const REPLAY_INVALID_SIGNATURE_INTERVAL: u64 = 8;
+const REPLAY_INVALID_SIGNATURE_TX_INDEX: u64 = 8_192 - 1;
 
 #[derive(Default)]
 pub struct CoreStatusRecoveryState {
@@ -210,6 +215,9 @@ fn try_send_unsent_inflight_slots(
             }
             println!("[CORE] replay_sent: slot={}, txs={}", slot, tx_count);
             publish_slot_length(runtime, slot, tx_count);
+            if slot % SLOT_DUMP_INTERVAL == 0 {
+                publish_slot_dump(runtime, slot);
+            }
             slot_send_started_at.insert(slot, Instant::now());
         } else {
             println!("[CORE] replay_send_failed: slot={}, txs={}", slot, tx_count);
@@ -243,6 +251,7 @@ fn try_send_slot_to_sigverify(runtime: &mut SenderRuntime, slot: u64, tx_count: 
                 std::slice::from_raw_parts_mut(tx_ptr, packet_length)
             };
             tx_slice.copy_from_slice(&runtime.template_bytes);
+            maybe_corrupt_replay_signature(slot, index, tx_slice);
             let offset = unsafe { runtime.allocator.offset(ptr) };
             chunk_offsets.push(offset);
             chunk_messages.push(IngressSigverifyMessage {
@@ -272,11 +281,25 @@ fn try_send_slot_to_sigverify(runtime: &mut SenderRuntime, slot: u64, tx_count: 
 }
 
 fn publish_slot_length(runtime: &mut SenderRuntime, slot: u64, tx_count: u64) {
+    publish_slot_verification_message(runtime, slot, SLOT_LENGTH, tx_count);
+}
+
+fn publish_slot_dump(runtime: &mut SenderRuntime, slot: u64) {
+    println!("[CORE] replay_dump_requested: slot={}", slot);
+    publish_slot_verification_message(runtime, slot, SLOT_DUMP, 0);
+}
+
+fn publish_slot_verification_message(
+    runtime: &mut SenderRuntime,
+    slot: u64,
+    message_kind: u8,
+    data: u64,
+) {
     runtime.slot_verification_queue.sync();
     let slot_verification = SlotVerificationMessage {
         slot,
-        message_kind: SLOT_LENGTH,
-        data: tx_count,
+        message_kind,
+        data,
     };
     if runtime
         .slot_verification_queue
@@ -285,6 +308,22 @@ fn publish_slot_length(runtime: &mut SenderRuntime, slot: u64, tx_count: u64) {
     {
         runtime.slot_verification_queue.commit();
     }
+}
+
+fn maybe_corrupt_replay_signature(slot: u64, index: u64, tx_bytes: &mut [u8]) {
+    if slot % REPLAY_INVALID_SIGNATURE_INTERVAL != 0 || index != REPLAY_INVALID_SIGNATURE_TX_INDEX {
+        return;
+    }
+    // Solana wire format for one-signature tx starts with compact-u16 sig count
+    // byte, followed by 64 signature bytes.
+    if tx_bytes.len() < 65 {
+        return;
+    }
+    tx_bytes[1..65].fill(0);
+    println!(
+        "[CORE] replay_injected_invalid_signature: slot={}, index={}",
+        slot, index
+    );
 }
 
 fn consume_slot_replay_complete(
