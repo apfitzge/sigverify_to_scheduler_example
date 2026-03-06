@@ -68,6 +68,7 @@ pub fn spawn_internal_workers(
                     }
 
                     let mut response = WorkerToSchdulerMessage {
+                        slot: message.slot,
                         num_transactions: message.num_transactions,
                         transaction_batch_offset: message.transaction_batch_offset,
                         responses_offset: 0,

@@ -5,6 +5,8 @@
 pub struct SchedulerToWorkerMessage {
     /// Flags for handling execution differently
     pub flags: u16,
+    /// Source slot for this work item. `u64::MAX` means normal TPU path.
+    pub slot: u64,
     /// Number of transactions in the batch
     pub num_transactions: u8,
     /// Offset of transaction slice - each element is [`TransactionItem`]
@@ -23,6 +25,8 @@ pub struct TransactionItem {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WorkerToSchdulerMessage {
+    /// Source slot for this work item. `u64::MAX` means normal TPU path.
+    pub slot: u64,
     /// Number of transactions in the batch
     pub num_transactions: u8,
     /// Offset of transaction slice - each element is [`TransactionItem`]

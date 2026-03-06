@@ -7,9 +7,9 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerTo
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
-use slot_verification_types::SlotVerificationMessage;
+use slot_verification_types::{SLOT_LENGTH, SlotVerificationMessage};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::error::Error;
 use std::fs::File;
 use std::mem::size_of;
@@ -89,6 +89,7 @@ impl Ord for QueuedTx {
 }
 
 type PriorityQueue = BinaryHeap<QueuedTx>;
+type ReplaySlotQueues = BTreeMap<u64, BTreeMap<u64, TransactionRegion>>;
 
 #[derive(Default)]
 struct SchedulerStats {
@@ -125,6 +126,20 @@ impl SchedulerScratch {
             batch.clear();
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ReplayQueuedTx {
+    index: u64,
+    region: TransactionRegion,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ReplaySlotProgress {
+    expected_txs: Option<u64>,
+    seen_txs: u64,
+    scheduled_txs: u64,
+    completed_txs: u64,
 }
 
 fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error>> {
@@ -231,6 +246,20 @@ fn select_thread_round_robin(
     worker_batches: &[Vec<QueuedTx>],
     num_workers: usize,
 ) -> ThreadId {
+    select_thread_by_load(
+        schedulable_threads,
+        round_robin_worker,
+        worker_batches,
+        num_workers,
+    )
+}
+
+fn select_thread_by_load<T>(
+    schedulable_threads: ThreadSet,
+    round_robin_worker: &mut usize,
+    worker_batches: &[Vec<T>],
+    num_workers: usize,
+) -> ThreadId {
     let mut best_thread: Option<(ThreadId, usize)> = None;
     for offset in 0..num_workers {
         let candidate = (*round_robin_worker + offset) % num_workers;
@@ -312,6 +341,8 @@ fn drain_input(
     sigverify_scheduler_queue: &MpmcConsumer<SigverifySchedulerMessage>,
     allocator: &Allocator,
     priority_queue: &mut PriorityQueue,
+    replay_slot_queues: &mut ReplaySlotQueues,
+    replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
     next_priority_index: &mut u64,
     scratch: &mut SchedulerScratch,
     stats: &mut SchedulerStats,
@@ -323,16 +354,27 @@ fn drain_input(
         };
         scratch.input_batch.clear();
         for packet in batch_iter {
-            scratch.input_batch.push(TransactionRegion::from(&packet));
-        }
-        if scratch.input_batch.is_empty() {
-            break;
+            stats.packets_seen_per_slot += 1;
+            stats.seen_message_bytes_per_slot += packet.packet_length as u64;
+            if packet.slot != u64::MAX {
+                replay_slot_progress
+                    .entry(packet.slot)
+                    .or_default()
+                    .seen_txs += 1;
+                replay_slot_queues
+                    .entry(packet.slot)
+                    .or_default()
+                    .insert(packet.index, TransactionRegion::from(&packet));
+            } else {
+                scratch.input_batch.push(TransactionRegion::from(&packet));
+            }
         }
 
         drained_batches += 1;
-        stats.packets_seen_per_slot += scratch.input_batch.len() as u64;
+        if scratch.input_batch.is_empty() {
+            continue;
+        }
         for region in scratch.input_batch.drain(..) {
-            stats.seen_message_bytes_per_slot += region.length as u64;
             handle_received_packet(
                 allocator,
                 region,
@@ -340,6 +382,194 @@ fn drain_input(
                 next_priority_index,
                 stats,
             );
+        }
+    }
+}
+
+fn dispatch_replay_worker_batch(
+    allocator: &Allocator,
+    batch: &mut Vec<ReplayQueuedTx>,
+    worker_index: usize,
+    scheduler_to_worker_queues: &mut [SpscProducer<SchedulerToWorkerMessage>],
+    thread_aware_locks: &mut ThreadAwareAccountLocks,
+    replay_slot_queues: &mut ReplaySlotQueues,
+    slot: u64,
+    stats: &mut SchedulerStats,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+
+    let alloc_size = batch.len() * size_of::<TransactionItem>();
+    let Some(alloc_ptr) = allocator.allocate(alloc_size as u32) else {
+        for replay_tx in batch.drain(..) {
+            let tx_view = transaction_view_from_message(allocator, &replay_tx.region);
+            thread_aware_locks.unlock_accounts(
+                tx_view.write_locks(),
+                std::iter::empty(),
+                worker_index,
+            );
+            replay_slot_queues
+                .entry(slot)
+                .or_default()
+                .insert(replay_tx.index, replay_tx.region);
+        }
+        return false;
+    };
+
+    let tx_items = alloc_ptr.cast::<TransactionItem>().as_ptr();
+    for (i, replay_tx) in batch.iter().enumerate() {
+        unsafe {
+            tx_items.add(i).write(TransactionItem {
+                transaction_offset: replay_tx.region.offset,
+                transaction_length: replay_tx.region.length,
+            });
+        }
+    }
+
+    let batch_offset = unsafe { allocator.offset(alloc_ptr) };
+    let message = SchedulerToWorkerMessage {
+        flags: 0,
+        slot,
+        num_transactions: batch.len() as u8,
+        transaction_batch_offset: batch_offset as u64,
+    };
+    let producer = &mut scheduler_to_worker_queues[worker_index];
+    producer.sync();
+    match producer.try_write(message) {
+        Ok(()) => {
+            producer.commit();
+            stats.packets_sent_per_slot += batch.len() as u64;
+            stats.batches_sent_per_slot += 1;
+            batch.clear();
+            true
+        }
+        Err(_returned) => {
+            unsafe { allocator.free_offset(batch_offset) };
+            for replay_tx in batch.drain(..) {
+                let tx_view = transaction_view_from_message(allocator, &replay_tx.region);
+                thread_aware_locks.unlock_accounts(
+                    tx_view.write_locks(),
+                    std::iter::empty(),
+                    worker_index,
+                );
+                replay_slot_queues
+                    .entry(slot)
+                    .or_default()
+                    .insert(replay_tx.index, replay_tx.region);
+            }
+            false
+        }
+    }
+}
+
+fn schedule_replay_slot_queued(
+    allocator: &Allocator,
+    num_workers: usize,
+    replay_slot_queues: &mut ReplaySlotQueues,
+    thread_aware_locks: &mut ThreadAwareAccountLocks,
+    round_robin_worker: &mut usize,
+    scheduler_to_worker_queues: &mut [SpscProducer<SchedulerToWorkerMessage>],
+    stats: &mut SchedulerStats,
+    replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
+) {
+    if replay_slot_queues.is_empty() {
+        return;
+    }
+
+    let Some((&slot, _)) = replay_slot_queues.iter().next() else {
+        return;
+    };
+    let mut replay_worker_batches: Vec<Vec<ReplayQueuedTx>> = (0..num_workers)
+        .map(|_| Vec::with_capacity(DISPATCH_BATCH_SIZE_PER_WORKER))
+        .collect();
+    let mut selected_txs = 0usize;
+    while selected_txs < MAX_SCHEDULE_SELECTED_TXS {
+        let replay_tx = {
+            let Some(slot_queue) = replay_slot_queues.get_mut(&slot) else {
+                break;
+            };
+            let Some((index, region)) = slot_queue.pop_first() else {
+                replay_slot_queues.remove(&slot);
+                break;
+            };
+            ReplayQueuedTx { index, region }
+        };
+
+        if replay_slot_queues
+            .get(&slot)
+            .is_some_and(BTreeMap::is_empty)
+        {
+            replay_slot_queues.remove(&slot);
+        }
+
+        let tx_view = transaction_view_from_message(allocator, &replay_tx.region);
+        let maybe_thread = thread_aware_locks
+            .try_lock_accounts(
+                tx_view.write_locks(),
+                std::iter::empty(),
+                ThreadSet::any(num_workers),
+                |schedulable_threads| {
+                    select_thread_by_load(
+                        schedulable_threads,
+                        round_robin_worker,
+                        &replay_worker_batches,
+                        num_workers,
+                    )
+                },
+            )
+            .ok();
+
+        let Some(thread_id) = maybe_thread else {
+            replay_slot_queues
+                .entry(slot)
+                .or_default()
+                .insert(replay_tx.index, replay_tx.region);
+            stats.lock_conflict_deferred_per_slot += 1;
+            // Preserve strict in-slot index order: do not schedule larger indexes after conflict.
+            break;
+        };
+
+        let worker_batch = &mut replay_worker_batches[thread_id];
+        worker_batch.push(replay_tx);
+        if worker_batch.len() == DISPATCH_BATCH_SIZE_PER_WORKER {
+            let batch_len = worker_batch.len();
+            if !dispatch_replay_worker_batch(
+                allocator,
+                worker_batch,
+                thread_id,
+                scheduler_to_worker_queues,
+                thread_aware_locks,
+                replay_slot_queues,
+                slot,
+                stats,
+            ) {
+                // Queue-full or allocation failure: stop and retry later.
+                break;
+            }
+            replay_slot_progress.entry(slot).or_default().scheduled_txs += batch_len as u64;
+        }
+        selected_txs += 1;
+    }
+
+    for (worker_index, batch) in replay_worker_batches.iter_mut().enumerate() {
+        if batch.is_empty() {
+            continue;
+        }
+        let batch_len = batch.len();
+        if dispatch_replay_worker_batch(
+            allocator,
+            batch,
+            worker_index,
+            scheduler_to_worker_queues,
+            thread_aware_locks,
+            replay_slot_queues,
+            slot,
+            stats,
+        ) {
+            replay_slot_progress.entry(slot).or_default().scheduled_txs += batch_len as u64;
+        } else {
+            break;
         }
     }
 }
@@ -492,6 +722,7 @@ fn dispatch_worker_batch(
     let batch_offset = unsafe { allocator.offset(alloc_ptr) };
     let message = SchedulerToWorkerMessage {
         flags: 0,
+        slot: u64::MAX,
         num_transactions: batch.len() as u8,
         transaction_batch_offset: batch_offset as u64,
     };
@@ -527,6 +758,7 @@ fn process_worker_responses(
     worker_to_scheduler_queues: &mut [SpscConsumer<WorkerToSchdulerMessage>],
     thread_aware_locks: &mut ThreadAwareAccountLocks,
     stats: &mut SchedulerStats,
+    replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
 ) {
     for (worker_index, consumer) in worker_to_scheduler_queues.iter_mut().enumerate() {
         consumer.sync();
@@ -535,6 +767,12 @@ fn process_worker_responses(
             let response = *response_ref;
             consumed_any = true;
             stats.batches_received_back_per_slot += 1;
+            if response.slot != u64::MAX {
+                replay_slot_progress
+                    .entry(response.slot)
+                    .or_default()
+                    .completed_txs += response.num_transactions as u64;
+            }
 
             let batch_ptr =
                 unsafe { allocator.ptr_from_offset(response.transaction_batch_offset as usize) };
@@ -564,21 +802,26 @@ fn process_worker_responses(
 
 fn print_slot_stats(
     allocator: &Allocator,
-    priority_queue_len: usize,
+    queued_txs: usize,
     stats: &mut SchedulerStats,
     slot: u64,
+    replay_progress: ReplaySlotProgress,
 ) {
     println!(
-        "[SCHEDULER] slot={}, packets_seen_per_slot={}, seen_message_bytes_per_slot={}, packets_sent_per_slot={}, packets_dropped_per_slot={}, lock_conflict_deferred_per_slot={}, queued_txs={}, batches_sent_per_slot={}, batches_received_back_per_slot={}, outstanding_allocation_bytes={}",
+        "[SCHEDULER] slot={}, packets_seen_per_slot={}, seen_message_bytes_per_slot={}, packets_sent_per_slot={}, packets_dropped_per_slot={}, lock_conflict_deferred_per_slot={}, queued_txs={}, batches_sent_per_slot={}, batches_received_back_per_slot={}, replay_expected_txs={:?}, replay_seen_txs={}, replay_scheduled_txs={}, replay_completed_txs={}, outstanding_allocation_bytes={}",
         slot,
         stats.packets_seen_per_slot,
         stats.seen_message_bytes_per_slot,
         stats.packets_sent_per_slot,
         stats.packets_dropped_per_slot,
         stats.lock_conflict_deferred_per_slot,
-        priority_queue_len,
+        queued_txs,
         stats.batches_sent_per_slot,
         stats.batches_received_back_per_slot,
+        replay_progress.expected_txs,
+        replay_progress.seen_txs,
+        replay_progress.scheduled_txs,
+        replay_progress.completed_txs,
         allocator.outstanding_allocation_bytes()
     );
     *stats = SchedulerStats::default();
@@ -592,6 +835,27 @@ fn drain_core_status_queue(
         for status in batch_iter {
             *latest_status = Some(status);
         }
+    }
+}
+
+fn drain_slot_verification_queue(
+    slot_verification_queue: &mut SpscConsumer<SlotVerificationMessage>,
+    replay_slot_progress: &mut BTreeMap<u64, ReplaySlotProgress>,
+) {
+    slot_verification_queue.sync();
+    let mut consumed_any = false;
+    while let Some(message_ref) = slot_verification_queue.try_read() {
+        let message = *message_ref;
+        consumed_any = true;
+        if message.message_kind == SLOT_LENGTH {
+            replay_slot_progress
+                .entry(message.slot)
+                .or_default()
+                .expected_txs = Some(message.data);
+        }
+    }
+    if consumed_any {
+        slot_verification_queue.finalize();
     }
 }
 
@@ -616,7 +880,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let core_scheduler_status_queue = unsafe {
         MpmcConsumer::<CoreSchedulerStatusMessage>::join(&core_scheduler_status_queue_file)?
     };
-    let mut _slot_verification_queue =
+    let mut slot_verification_queue =
         unsafe { SpscConsumer::<SlotVerificationMessage>::join(&slot_verification_queue_file)? };
     let mut scheduler_to_worker_queues: Vec<SpscProducer<SchedulerToWorkerMessage>> =
         scheduler_to_worker_files
@@ -635,6 +899,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut stats = SchedulerStats::default();
     let mut round_robin_worker = 0usize;
     let mut priority_queue: PriorityQueue = BinaryHeap::with_capacity(QUEUE_CAPACITY_TXS);
+    let mut replay_slot_queues: ReplaySlotQueues = BTreeMap::new();
+    let mut replay_slot_progress: BTreeMap<u64, ReplaySlotProgress> = BTreeMap::new();
     let mut next_priority_index: u64 = u64::MAX;
     let mut thread_aware_locks = ThreadAwareAccountLocks::new(num_workers);
     let mut scratch = SchedulerScratch::new(num_workers);
@@ -644,6 +910,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
         drain_core_status_queue(&core_scheduler_status_queue, &mut latest_core_status);
+        drain_slot_verification_queue(&mut slot_verification_queue, &mut replay_slot_progress);
         let is_leader = latest_core_status
             .map(|status| status.leader_status != 0)
             .unwrap_or(false);
@@ -651,7 +918,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             match observed_status_slot {
                 None => observed_status_slot = Some(status.slot),
                 Some(previous_slot) if previous_slot != status.slot => {
-                    print_slot_stats(&allocator, priority_queue.len(), &mut stats, previous_slot);
+                    let replay_len: usize = replay_slot_queues.values().map(BTreeMap::len).sum();
+                    print_slot_stats(
+                        &allocator,
+                        priority_queue.len() + replay_len,
+                        &mut stats,
+                        previous_slot,
+                        replay_slot_progress
+                            .remove(&previous_slot)
+                            .unwrap_or_default(),
+                    );
                     observed_status_slot = Some(status.slot);
                 }
                 Some(_) => {}
@@ -661,9 +937,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             &sigverify_scheduler_queue,
             &allocator,
             &mut priority_queue,
+            &mut replay_slot_queues,
+            &mut replay_slot_progress,
             &mut next_priority_index,
             &mut scratch,
             &mut stats,
+        );
+        schedule_replay_slot_queued(
+            &allocator,
+            num_workers,
+            &mut replay_slot_queues,
+            &mut thread_aware_locks,
+            &mut round_robin_worker,
+            &mut scheduler_to_worker_queues,
+            &mut stats,
+            &mut replay_slot_progress,
         );
         if is_leader {
             schedule_queued(
@@ -682,6 +970,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut worker_to_scheduler_queues,
             &mut thread_aware_locks,
             &mut stats,
+            &mut replay_slot_progress,
         );
         std::hint::spin_loop();
     }
