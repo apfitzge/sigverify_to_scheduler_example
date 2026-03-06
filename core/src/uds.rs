@@ -45,6 +45,7 @@ pub fn dispatch_initial_fds(
     ingress_queue_fd: RawFd,
     sigverify_scheduler_queue_fd: RawFd,
     core_scheduler_status_queue_fd: RawFd,
+    slot_verification_queue_fd: RawFd,
     scheduler_to_worker_queue_fds: &[RawFd],
     worker_to_scheduler_queue_fds: &[RawFd],
     num_workers: usize,
@@ -86,12 +87,13 @@ pub fn dispatch_initial_fds(
                     }
                     "scheduler" => {
                         let mut fds = Vec::with_capacity(
-                            3 + scheduler_to_worker_queue_fds.len()
+                            4 + scheduler_to_worker_queue_fds.len()
                                 + worker_to_scheduler_queue_fds.len(),
                         );
                         fds.push(allocator_fd);
                         fds.push(sigverify_scheduler_queue_fd);
                         fds.push(core_scheduler_status_queue_fd);
+                        fds.push(slot_verification_queue_fd);
                         fds.extend_from_slice(scheduler_to_worker_queue_fds);
                         fds.extend_from_slice(worker_to_scheduler_queue_fds);
                         let payload = scheduler_handoff_payload(num_workers);

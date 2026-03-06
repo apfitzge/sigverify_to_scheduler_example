@@ -7,6 +7,7 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerTo
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
+use slot_verification_types::SlotVerificationMessage;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
 use std::error::Error;
@@ -186,7 +187,7 @@ fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error
         }
     }
 
-    let expected_fds = 3 + num_workers + num_workers;
+    let expected_fds = 4 + num_workers + num_workers;
     if fds.len() < expected_fds {
         return Err(format!(
             "expected at least {expected_fds} fds for num_workers={num_workers}, got {}",
@@ -604,6 +605,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let allocator_file = File::from(fds.remove(0));
     let sigverify_scheduler_queue_file = File::from(fds.remove(0));
     let core_scheduler_status_queue_file = File::from(fds.remove(0));
+    let slot_verification_queue_file = File::from(fds.remove(0));
     let scheduler_to_worker_files: Vec<File> = fds.drain(0..num_workers).map(File::from).collect();
     let worker_to_scheduler_files: Vec<File> = fds.into_iter().map(File::from).collect();
 
@@ -614,6 +616,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let core_scheduler_status_queue = unsafe {
         MpmcConsumer::<CoreSchedulerStatusMessage>::join(&core_scheduler_status_queue_file)?
     };
+    let mut _slot_verification_queue =
+        unsafe { SpscConsumer::<SlotVerificationMessage>::join(&slot_verification_queue_file)? };
     let mut scheduler_to_worker_queues: Vec<SpscProducer<SchedulerToWorkerMessage>> =
         scheduler_to_worker_files
             .iter()

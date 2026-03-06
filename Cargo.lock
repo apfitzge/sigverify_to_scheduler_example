@@ -359,6 +359,7 @@ dependencies = [
  "shaq 1.0.2 (git+https://github.com/anza-xyz/shaq.git?rev=9e8c939e6149fb2e6a7570f84bef67f5421bbc68)",
  "signal-hook",
  "sigverify_scheduler_types",
+ "slot_verification_types",
  "toml",
  "transaction_generator",
 ]
@@ -929,6 +930,7 @@ dependencies = [
  "shaq 1.0.2 (git+https://github.com/anza-xyz/shaq.git?rev=9e8c939e6149fb2e6a7570f84bef67f5421bbc68)",
  "signal-hook",
  "sigverify_scheduler_types",
+ "slot_verification_types",
  "transaction_view",
 ]
 
@@ -1087,6 +1089,10 @@ dependencies = [
 
 [[package]]
 name = "sigverify_scheduler_types"
+version = "0.1.0"
+
+[[package]]
+name = "slot_verification_types"
 version = "0.1.0"
 
 [[package]]

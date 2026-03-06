@@ -4,6 +4,7 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
 use shaq::mpmc::{Producer as MpmcProducer, minimum_file_size as mpmc_minimum_file_size};
 use shaq::spsc::{Producer as SpscProducer, minimum_file_size as spsc_minimum_file_size};
 use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
+use slot_verification_types::SlotVerificationMessage;
 use std::error::Error;
 use std::ffi::CString;
 use std::fs::File;
@@ -27,6 +28,11 @@ pub struct SigverifySchedulerQueueRegion {
 pub struct CoreSchedulerStatusQueueRegion {
     pub file: File,
     _producer: MpmcProducer<CoreSchedulerStatusMessage>,
+}
+
+pub struct SlotVerificationQueueRegion {
+    pub file: File,
+    _producer: SpscProducer<SlotVerificationMessage>,
 }
 
 pub struct SchedulerWorkerQueueSet<T> {
@@ -124,6 +130,25 @@ impl CoreSchedulerStatusQueueRegion {
         let file = create_memfd(CORE_SCHEDULER_STATUS_QUEUE_MEMFD_NAME)?;
         let producer =
             unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::create(&file, file_size_bytes)? };
+
+        Ok(Self {
+            file,
+            _producer: producer,
+        })
+    }
+}
+
+impl SlotVerificationQueueRegion {
+    pub fn create(requested_elements: usize) -> Result<Self, Box<dyn Error>> {
+        const SLOT_VERIFICATION_QUEUE_MEMFD_NAME: &str = "core-slot-verification-spsc";
+
+        let capacity_elements =
+            normalize_queue_capacity(requested_elements, "scheduler.output_queue_size")?;
+        let file_size_bytes = spsc_minimum_file_size::<SlotVerificationMessage>(capacity_elements);
+
+        let file = create_memfd(SLOT_VERIFICATION_QUEUE_MEMFD_NAME)?;
+        let producer =
+            unsafe { SpscProducer::<SlotVerificationMessage>::create(&file, file_size_bytes)? };
 
         Ok(Self {
             file,

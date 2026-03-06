@@ -9,6 +9,7 @@ members = [
     "transaction_view",
     "ingress_sigverify_types",
     "sigverify_scheduler_types",
+    "slot_verification_types",
     "scheduler_worker_types",
 ]
 resolver = "2"
@@ -23,6 +24,7 @@ clap = { version = "4.5.31", features = ["derive"] }
 libc = "0.2"
 ingress_sigverify_types = { path = "ingress_sigverify_types" }
 sigverify_scheduler_types = { path = "sigverify_scheduler_types" }
+slot_verification_types = { path = "slot_verification_types" }
 scheduler_worker_types = { path = "scheduler_worker_types" }
 affinity = { path = "affinity" }
 transaction_view = { path = "transaction_view" }

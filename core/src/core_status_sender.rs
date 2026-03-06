@@ -1,6 +1,8 @@
 use rts_alloc::Allocator;
 use shaq::mpmc::Producer as MpmcProducer;
+use shaq::spsc::Producer as SpscProducer;
 use sigverify_scheduler_types::CoreSchedulerStatusMessage;
+use slot_verification_types::{SLOT_LENGTH, SlotVerificationMessage};
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -13,6 +15,7 @@ use transaction_generator::build_default_transfer_template;
 pub fn spawn_core_scheduler_status_sender(
     core_scheduler_status_queue_fd: RawFd,
     allocator_fd: RawFd,
+    slot_verification_queue_fd: RawFd,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, Box<dyn Error>> {
     const PREPARED_TXS_PER_NON_LEADER_SLOT: usize = 16 * 1024;
@@ -21,10 +24,15 @@ pub fn spawn_core_scheduler_status_sender(
 
     let queue_fd = dup_fd(core_scheduler_status_queue_fd)?;
     let allocator_fd = dup_fd(allocator_fd)?;
+    let slot_verification_queue_fd = dup_fd(slot_verification_queue_fd)?;
     let handle = std::thread::spawn(move || {
         let queue_file = File::from(queue_fd);
         let queue = unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::join(&queue_file) }
             .expect("core status sender failed to join core->scheduler status queue");
+        let slot_verification_queue_file = File::from(slot_verification_queue_fd);
+        let mut slot_verification_queue =
+            unsafe { SpscProducer::<SlotVerificationMessage>::join(&slot_verification_queue_file) }
+                .expect("core status sender failed to join slot-verification queue");
         let allocator_file = File::from(allocator_fd);
         let allocator =
             Allocator::join(&allocator_file).expect("core status sender failed to join allocator");
@@ -71,6 +79,17 @@ pub fn spawn_core_scheduler_status_sender(
                     prepared_offsets.push(offset);
                 }
                 prepared_slot = Some(slot);
+                if !prepared_offsets.is_empty() {
+                    slot_verification_queue.sync();
+                    let slot_verification = SlotVerificationMessage {
+                        slot,
+                        message_kind: SLOT_LENGTH,
+                        data: prepared_offsets.len() as u64,
+                    };
+                    if slot_verification_queue.try_write(slot_verification).is_ok() {
+                        slot_verification_queue.commit();
+                    }
+                }
             }
 
             let message = [CoreSchedulerStatusMessage {
