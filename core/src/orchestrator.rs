@@ -190,6 +190,7 @@ fn run_generation(
             .file
             .as_raw_fd(),
         resources.allocator_region.file.as_raw_fd(),
+        resources.ingress_sigverify_queue_region.file.as_raw_fd(),
         resources.slot_verification_queue_region.file.as_raw_fd(),
         Arc::clone(&core_status_shutdown),
     )?;

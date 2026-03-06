@@ -17,4 +17,6 @@ pub struct IngressSigverifyMessage {
     pub packet_length: u16,
     /// Optional slot tag for this packet. `u64::MAX` means unset.
     pub slot: u64,
+    /// Optional per-source transaction index. `u64::MAX` means unset.
+    pub index: u64,
 }

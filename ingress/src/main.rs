@@ -250,6 +250,7 @@ fn run_ingress_thread(
                     packet_offset: offset as u64,
                     packet_length: packet_length as u16,
                     slot: u64::MAX,
+                    index: u64::MAX,
                 });
                 allocated_ptrs.push(ptr);
             }
@@ -299,6 +300,7 @@ fn run_ingress_thread(
                     packet_offset: offset as u64,
                     packet_length: packet_length as u16,
                     slot: u64::MAX,
+                    index: u64::MAX,
                 });
                 allocated_ptrs.push(ptr);
             }

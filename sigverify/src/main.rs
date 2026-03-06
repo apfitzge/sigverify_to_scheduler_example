@@ -166,6 +166,7 @@ fn run_sigverify_thread(
         packet_offset: 0,
         packet_length: 0,
         slot: u64::MAX,
+        index: u64::MAX,
     };
     pin_current_thread_to_cpu(worker_cpu_id)?;
 
@@ -214,6 +215,7 @@ fn run_sigverify_thread(
                 packet_offset: message.packet_offset,
                 packet_length: message.packet_length,
                 slot: message.slot,
+                index: message.index,
             });
         }
 

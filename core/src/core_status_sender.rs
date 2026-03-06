@@ -1,3 +1,4 @@
+use ingress_sigverify_types::IngressSigverifyMessage;
 use rts_alloc::Allocator;
 use shaq::mpmc::Producer as MpmcProducer;
 use shaq::spsc::Producer as SpscProducer;
@@ -15,6 +16,7 @@ use transaction_generator::build_default_transfer_template;
 pub fn spawn_core_scheduler_status_sender(
     core_scheduler_status_queue_fd: RawFd,
     allocator_fd: RawFd,
+    ingress_sigverify_queue_fd: RawFd,
     slot_verification_queue_fd: RawFd,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, Box<dyn Error>> {
@@ -22,13 +24,19 @@ pub fn spawn_core_scheduler_status_sender(
     const SLOT_DURATION_MS: u128 = 400;
     const PUSH_INTERVAL: Duration = Duration::from_millis(100);
 
-    let queue_fd = dup_fd(core_scheduler_status_queue_fd)?;
+    let status_queue_fd = dup_fd(core_scheduler_status_queue_fd)?;
     let allocator_fd = dup_fd(allocator_fd)?;
+    let ingress_sigverify_queue_fd = dup_fd(ingress_sigverify_queue_fd)?;
     let slot_verification_queue_fd = dup_fd(slot_verification_queue_fd)?;
     let handle = std::thread::spawn(move || {
-        let queue_file = File::from(queue_fd);
-        let queue = unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::join(&queue_file) }
-            .expect("core status sender failed to join core->scheduler status queue");
+        let status_queue_file = File::from(status_queue_fd);
+        let status_queue =
+            unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::join(&status_queue_file) }
+                .expect("core status sender failed to join core->scheduler status queue");
+        let ingress_sigverify_queue_file = File::from(ingress_sigverify_queue_fd);
+        let ingress_sigverify_queue =
+            unsafe { MpmcProducer::<IngressSigverifyMessage>::join(&ingress_sigverify_queue_file) }
+                .expect("core status sender failed to join ingress->sigverify queue");
         let slot_verification_queue_file = File::from(slot_verification_queue_fd);
         let mut slot_verification_queue =
             unsafe { SpscProducer::<SlotVerificationMessage>::join(&slot_verification_queue_file) }
@@ -80,14 +88,33 @@ pub fn spawn_core_scheduler_status_sender(
                 }
                 prepared_slot = Some(slot);
                 if !prepared_offsets.is_empty() {
-                    slot_verification_queue.sync();
-                    let slot_verification = SlotVerificationMessage {
-                        slot,
-                        message_kind: SLOT_LENGTH,
-                        data: prepared_offsets.len() as u64,
-                    };
-                    if slot_verification_queue.try_write(slot_verification).is_ok() {
-                        slot_verification_queue.commit();
+                    let mut messages = Vec::with_capacity(prepared_offsets.len());
+                    for (index, offset) in prepared_offsets.iter().enumerate() {
+                        messages.push(IngressSigverifyMessage {
+                            flags: 0,
+                            src_addr: [0u8; 16],
+                            packet_offset: *offset as u64,
+                            packet_length: template.serialized_tx.len() as u16,
+                            slot,
+                            index: index as u64,
+                        });
+                    }
+
+                    if ingress_sigverify_queue.try_write_slice(&messages) {
+                        slot_verification_queue.sync();
+                        let slot_verification = SlotVerificationMessage {
+                            slot,
+                            message_kind: SLOT_LENGTH,
+                            data: messages.len() as u64,
+                        };
+                        if slot_verification_queue.try_write(slot_verification).is_ok() {
+                            slot_verification_queue.commit();
+                        }
+                        prepared_offsets.clear();
+                    } else {
+                        for offset in prepared_offsets.drain(..) {
+                            unsafe { allocator.free_offset(offset) };
+                        }
                     }
                 }
             }
@@ -97,7 +124,7 @@ pub fn spawn_core_scheduler_status_sender(
                 percent,
                 leader_status,
             }];
-            let _ = queue.try_write_slice(&message);
+            let _ = status_queue.try_write_slice(&message);
 
             std::thread::sleep(PUSH_INTERVAL);
         }
