@@ -1,18 +1,18 @@
+use crate::core_status_sender::spawn_core_scheduler_status_sender;
+use crate::internal_workers::spawn_internal_workers;
 use crate::process::{
-    MonitorOutcome, RestartCause, apply_current_thread_affinity_mask, apply_process_affinity_mask,
-    monitor_processes, posix_spawn_process,
+    MonitorOutcome, RestartCause, apply_process_affinity_mask, monitor_processes,
+    posix_spawn_process,
 };
 use crate::shmem::{
-    AllocatorRegion, IngressSigverifyQueueRegion, SchedulerWorkerQueueSet,
-    SigverifySchedulerQueueRegion,
+    AllocatorRegion, CoreSchedulerStatusQueueRegion, IngressSigverifyQueueRegion,
+    SchedulerWorkerQueueSet, SigverifySchedulerQueueRegion,
 };
 use crate::uds::{UdsListenerGuard, dispatch_initial_fds};
 use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
 use serde::Deserialize;
-use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use std::error::Error;
-use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,16 +84,12 @@ struct ProcessLaunchConfig {
     config_path: Option<PathBuf>,
 }
 
-struct InternalWorker {
-    _index: usize,
-    handle: JoinHandle<()>,
-}
-
 struct GenerationResources {
     uds_listener: UdsListenerGuard,
     allocator_region: AllocatorRegion,
     ingress_sigverify_queue_region: IngressSigverifyQueueRegion,
     sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion,
+    core_scheduler_status_queue_region: CoreSchedulerStatusQueueRegion,
     scheduler_to_worker_queues: SchedulerWorkerQueueSet<SchedulerToWorkerMessage>,
     worker_to_scheduler_queues: SchedulerWorkerQueueSet<WorkerToSchdulerMessage>,
 }
@@ -185,6 +181,14 @@ fn run_generation(
         config.workers.worker_delay_ns,
         Arc::clone(&worker_shutdown),
     )?;
+    let core_status_shutdown = Arc::new(AtomicBool::new(false));
+    let core_status_sender = spawn_core_scheduler_status_sender(
+        resources
+            .core_scheduler_status_queue_region
+            .file
+            .as_raw_fd(),
+        Arc::clone(&core_status_shutdown),
+    )?;
 
     let outcome = (|| -> Result<MonitorOutcome, Box<dyn Error>> {
         let mut processes = spawn_processes(config, binary_selection, &process_args)?;
@@ -194,6 +198,10 @@ fn run_generation(
             resources.allocator_region.file.as_raw_fd(),
             resources.ingress_sigverify_queue_region.file.as_raw_fd(),
             resources.sigverify_scheduler_queue_region.file.as_raw_fd(),
+            resources
+                .core_scheduler_status_queue_region
+                .file
+                .as_raw_fd(),
             &scheduler_to_worker_queue_fds,
             &worker_to_scheduler_queue_fds,
             config.workers.num_workers,
@@ -215,6 +223,10 @@ fn run_generation(
         )
     })();
 
+    core_status_shutdown.store(true, Ordering::Relaxed);
+    core_status_sender
+        .join()
+        .map_err(|_| "core status sender thread panicked")?;
     shutdown_and_join_workers(worker_shutdown, internal_workers)?;
     outcome
 }
@@ -228,6 +240,9 @@ fn create_generation_resources(config: &Config) -> Result<GenerationResources, B
         )?,
         sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion::create(
             config.sigverify.output_queue_size,
+        )?,
+        core_scheduler_status_queue_region: CoreSchedulerStatusQueueRegion::create(
+            config.scheduler.output_queue_size,
         )?,
         scheduler_to_worker_queues:
             SchedulerWorkerQueueSet::<SchedulerToWorkerMessage>::create_scheduler_to_worker(
@@ -267,7 +282,10 @@ fn build_process_args(config: &Config, binary_selection: &BinarySelection) -> Pr
 }
 
 fn build_args(uds_path: &Path, config_path: Option<&PathBuf>) -> Vec<String> {
-    let mut args = vec!["--uds-path".to_string(), uds_path.to_string_lossy().into_owned()];
+    let mut args = vec![
+        "--uds-path".to_string(),
+        uds_path.to_string_lossy().into_owned(),
+    ];
     if let Some(config_path) = config_path {
         args.push("--config".to_string());
         args.push(config_path.to_string_lossy().into_owned());
@@ -331,12 +349,11 @@ fn spawn_processes(
 
 fn shutdown_and_join_workers(
     worker_shutdown: Arc<AtomicBool>,
-    internal_workers: Vec<InternalWorker>,
+    internal_workers: Vec<JoinHandle<()>>,
 ) -> Result<(), Box<dyn Error>> {
     worker_shutdown.store(true, Ordering::Relaxed);
-    for worker in internal_workers {
-        worker
-            .handle
+    for worker_handle in internal_workers {
+        worker_handle
             .join()
             .map_err(|_| "internal worker thread panicked")?;
     }
@@ -398,113 +415,4 @@ fn load_config(path: &Path) -> Result<Config, Box<dyn Error>> {
 
 fn default_capture_stdio() -> bool {
     true
-}
-
-fn dup_fd(fd: RawFd) -> Result<OwnedFd, Box<dyn Error>> {
-    let duped = unsafe { libc::dup(fd) };
-    if duped < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(duped) };
-    Ok(owned)
-}
-
-fn spawn_internal_workers(
-    num_workers: usize,
-    scheduler_to_worker_queue_fds: &[RawFd],
-    worker_to_scheduler_queue_fds: &[RawFd],
-    worker_core_affinity_mask: Option<&str>,
-    worker_delay_ns: u64,
-    shutdown_requested: Arc<AtomicBool>,
-) -> Result<Vec<InternalWorker>, Box<dyn Error>> {
-    if scheduler_to_worker_queue_fds.len() != num_workers {
-        return Err("scheduler->worker queue fd count does not match num_workers".into());
-    }
-    if worker_to_scheduler_queue_fds.len() != num_workers {
-        return Err("worker->scheduler queue fd count does not match num_workers".into());
-    }
-
-    let mut workers = Vec::with_capacity(num_workers);
-    for worker_index in 0..num_workers {
-        let scheduler_to_worker_fd = dup_fd(scheduler_to_worker_queue_fds[worker_index])?;
-        let worker_to_scheduler_fd = dup_fd(worker_to_scheduler_queue_fds[worker_index])?;
-        let affinity_mask = worker_core_affinity_mask.map(str::to_string);
-        let response_delay_ns = worker_delay_ns;
-        let shutdown = Arc::clone(&shutdown_requested);
-
-        let handle = std::thread::spawn(move || {
-            if let Some(mask) = affinity_mask.as_deref() {
-                if let Err(err) = apply_current_thread_affinity_mask(mask) {
-                    eprintln!(
-                        "failed to apply worker affinity: index={}, mask={}, error={}",
-                        worker_index, mask, err
-                    );
-                }
-            }
-
-            let scheduler_to_worker_file = File::from(scheduler_to_worker_fd);
-            let worker_to_scheduler_file = File::from(worker_to_scheduler_fd);
-            let mut scheduler_to_worker =
-                unsafe { SpscConsumer::<SchedulerToWorkerMessage>::join(&scheduler_to_worker_file) }
-                    .expect("internal worker failed to join scheduler_to_worker queue");
-            let mut worker_to_scheduler =
-                unsafe { SpscProducer::<WorkerToSchdulerMessage>::join(&worker_to_scheduler_file) }
-                    .expect("internal worker failed to join worker_to_scheduler queue");
-
-            while !shutdown.load(Ordering::Relaxed) {
-                scheduler_to_worker.sync();
-                let mut consumed_any = false;
-                let mut produced_any = false;
-                while let Some(message_ref) = scheduler_to_worker.try_read() {
-                    let message = *message_ref;
-                    consumed_any = true;
-
-                    if response_delay_ns > 0 {
-                        let delay_start = Instant::now();
-                        while delay_start.elapsed().as_nanos() < response_delay_ns as u128 {
-                            std::hint::spin_loop();
-                        }
-                    }
-
-                    let mut response = WorkerToSchdulerMessage {
-                        num_transactions: message.num_transactions,
-                        transaction_batch_offset: message.transaction_batch_offset,
-                        responses_offset: 0,
-                    };
-
-                    loop {
-                        worker_to_scheduler.sync();
-                        match worker_to_scheduler.try_write(response) {
-                            Ok(()) => {
-                                produced_any = true;
-                                break;
-                            }
-                            Err(returned) => {
-                                response = returned;
-                                if shutdown.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                std::hint::spin_loop();
-                            }
-                        }
-                    }
-                }
-                if produced_any {
-                    worker_to_scheduler.commit();
-                }
-                if consumed_any {
-                    scheduler_to_worker.finalize();
-                } else {
-                    std::hint::spin_loop();
-                }
-            }
-        });
-
-        workers.push(InternalWorker {
-            _index: worker_index,
-            handle,
-        });
-    }
-
-    Ok(workers)
 }

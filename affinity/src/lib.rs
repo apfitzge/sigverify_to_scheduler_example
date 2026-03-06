@@ -9,7 +9,10 @@ pub fn get_allowed_cpu_ids() -> io::Result<Vec<usize>> {
     }
 
     let cpuset_bytes = unsafe {
-        std::slice::from_raw_parts((&cpuset as *const libc::cpu_set_t).cast::<u8>(), cpuset_size)
+        std::slice::from_raw_parts(
+            (&cpuset as *const libc::cpu_set_t).cast::<u8>(),
+            cpuset_size,
+        )
     };
     let mut cpu_ids = Vec::new();
     for (byte_index, byte) in cpuset_bytes.iter().enumerate() {
@@ -33,7 +36,10 @@ pub fn get_allowed_cpu_ids() -> io::Result<Vec<usize>> {
     Ok(cpu_ids)
 }
 
-pub fn select_worker_cpu_ids(num_threads: usize, allowed_cpu_ids: &[usize]) -> io::Result<Vec<usize>> {
+pub fn select_worker_cpu_ids(
+    num_threads: usize,
+    allowed_cpu_ids: &[usize],
+) -> io::Result<Vec<usize>> {
     if allowed_cpu_ids.len() < num_threads {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -60,7 +66,10 @@ pub fn pin_current_thread_to_cpu(cpu_id: usize) -> io::Result<()> {
     }
 
     let cpuset_bytes = unsafe {
-        std::slice::from_raw_parts_mut((&mut cpuset as *mut libc::cpu_set_t).cast::<u8>(), cpuset_size)
+        std::slice::from_raw_parts_mut(
+            (&mut cpuset as *mut libc::cpu_set_t).cast::<u8>(),
+            cpuset_size,
+        )
     };
     cpuset_bytes[cpu_id / 8] |= 1u8 << (cpu_id % 8);
 

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+mod core_status_sender;
+mod internal_workers;
 mod orchestrator;
 mod process;
 mod shmem;

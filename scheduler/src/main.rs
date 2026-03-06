@@ -6,7 +6,7 @@ use rts_alloc::Allocator;
 use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerToSchdulerMessage};
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
-use sigverify_scheduler_types::SigverifySchedulerMessage;
+use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
 use std::error::Error;
@@ -17,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use transaction_view::TransactionView;
 
 #[derive(Debug, Parser)]
@@ -91,13 +91,13 @@ type PriorityQueue = BinaryHeap<QueuedTx>;
 
 #[derive(Default)]
 struct SchedulerStats {
-    packets_seen_per_sec: u64,
-    seen_message_bytes_per_sec: u64,
-    packets_sent_per_sec: u64,
-    packets_dropped_per_sec: u64,
-    lock_conflict_deferred_per_sec: u64,
-    batches_sent_per_sec: u64,
-    batches_received_back_per_sec: u64,
+    packets_seen_per_slot: u64,
+    seen_message_bytes_per_slot: u64,
+    packets_sent_per_slot: u64,
+    packets_dropped_per_slot: u64,
+    lock_conflict_deferred_per_slot: u64,
+    batches_sent_per_slot: u64,
+    batches_received_back_per_slot: u64,
 }
 
 struct SchedulerScratch {
@@ -186,7 +186,7 @@ fn recv_handoff(stream_fd: RawFd) -> Result<(usize, Vec<OwnedFd>), Box<dyn Error
         }
     }
 
-    let expected_fds = 2 + num_workers + num_workers;
+    let expected_fds = 3 + num_workers + num_workers;
     if fds.len() < expected_fds {
         return Err(format!(
             "expected at least {expected_fds} fds for num_workers={num_workers}, got {}",
@@ -286,7 +286,7 @@ fn handle_received_packet(
         }
         ReceiptBehavior::DropAllOnReceipt => {
             unsafe { allocator.free_offset(region.offset as usize) };
-            stats.packets_dropped_per_sec += 1;
+            stats.packets_dropped_per_slot += 1;
         }
     }
 }
@@ -304,7 +304,7 @@ fn queue_push_with_capacity(
     }
 
     unsafe { allocator.free_offset(queued_tx.region.offset as usize) };
-    stats.packets_dropped_per_sec += 1;
+    stats.packets_dropped_per_slot += 1;
 }
 
 fn drain_input(
@@ -329,9 +329,9 @@ fn drain_input(
         }
 
         drained_batches += 1;
-        stats.packets_seen_per_sec += scratch.input_batch.len() as u64;
+        stats.packets_seen_per_slot += scratch.input_batch.len() as u64;
         for region in scratch.input_batch.drain(..) {
-            stats.seen_message_bytes_per_sec += region.length as u64;
+            stats.seen_message_bytes_per_slot += region.length as u64;
             handle_received_packet(
                 allocator,
                 region,
@@ -410,7 +410,7 @@ fn schedule_queued(
             }
         } else {
             scratch.deferred.push(queued_tx);
-            stats.lock_conflict_deferred_per_sec += 1;
+            stats.lock_conflict_deferred_per_slot += 1;
         }
     }
 
@@ -453,11 +453,7 @@ fn unlock_and_defer_batch(
 ) {
     for queued_tx in batch.drain(..) {
         let tx_view = transaction_view_from_message(allocator, &queued_tx.region);
-        thread_aware_locks.unlock_accounts(
-            tx_view.write_locks(),
-            std::iter::empty(),
-            worker_index,
-        );
+        thread_aware_locks.unlock_accounts(tx_view.write_locks(), std::iter::empty(), worker_index);
         deferred.push(queued_tx);
     }
 }
@@ -478,13 +474,7 @@ fn dispatch_worker_batch(
 
     let alloc_size = batch.len() * size_of::<TransactionItem>();
     let Some(alloc_ptr) = allocator.allocate(alloc_size as u32) else {
-        unlock_and_defer_batch(
-            allocator,
-            batch,
-            worker_index,
-            deferred,
-            thread_aware_locks,
-        );
+        unlock_and_defer_batch(allocator, batch, worker_index, deferred, thread_aware_locks);
         return false;
     };
 
@@ -510,8 +500,8 @@ fn dispatch_worker_batch(
     match producer.try_write(message) {
         Ok(()) => {
             producer.commit();
-            stats.packets_sent_per_sec += batch.len() as u64;
-            stats.batches_sent_per_sec += 1;
+            stats.packets_sent_per_slot += batch.len() as u64;
+            stats.batches_sent_per_slot += 1;
             batch.clear();
             true
         }
@@ -543,7 +533,7 @@ fn process_worker_responses(
         while let Some(response_ref) = consumer.try_read() {
             let response = *response_ref;
             consumed_any = true;
-            stats.batches_received_back_per_sec += 1;
+            stats.batches_received_back_per_slot += 1;
 
             let batch_ptr =
                 unsafe { allocator.ptr_from_offset(response.transaction_batch_offset as usize) };
@@ -571,31 +561,37 @@ fn process_worker_responses(
     }
 }
 
-fn maybe_print_stats(
-    next_stats: &mut Instant,
+fn print_slot_stats(
     allocator: &Allocator,
     priority_queue_len: usize,
     stats: &mut SchedulerStats,
+    slot: u64,
 ) {
-    let now = Instant::now();
-    if now < *next_stats {
-        return;
-    }
-
     println!(
-        "[SCHEDULER] packets_seen_per_sec={}, seen_message_bytes_per_sec={}, packets_sent_per_sec={}, packets_dropped_per_sec={}, lock_conflict_deferred_per_sec={}, queued_txs={}, batches_sent_per_sec={}, batches_received_back_per_sec={}, outstanding_allocation_bytes={}",
-        stats.packets_seen_per_sec,
-        stats.seen_message_bytes_per_sec,
-        stats.packets_sent_per_sec,
-        stats.packets_dropped_per_sec,
-        stats.lock_conflict_deferred_per_sec,
+        "[SCHEDULER] slot={}, packets_seen_per_slot={}, seen_message_bytes_per_slot={}, packets_sent_per_slot={}, packets_dropped_per_slot={}, lock_conflict_deferred_per_slot={}, queued_txs={}, batches_sent_per_slot={}, batches_received_back_per_slot={}, outstanding_allocation_bytes={}",
+        slot,
+        stats.packets_seen_per_slot,
+        stats.seen_message_bytes_per_slot,
+        stats.packets_sent_per_slot,
+        stats.packets_dropped_per_slot,
+        stats.lock_conflict_deferred_per_slot,
         priority_queue_len,
-        stats.batches_sent_per_sec,
-        stats.batches_received_back_per_sec,
+        stats.batches_sent_per_slot,
+        stats.batches_received_back_per_slot,
         allocator.outstanding_allocation_bytes()
     );
     *stats = SchedulerStats::default();
-    *next_stats = now + Duration::from_secs(1);
+}
+
+fn drain_core_status_queue(
+    core_scheduler_status_queue: &MpmcConsumer<CoreSchedulerStatusMessage>,
+    latest_status: &mut Option<CoreSchedulerStatusMessage>,
+) {
+    while let Some(batch_iter) = core_scheduler_status_queue.try_read_batch(usize::MAX) {
+        for status in batch_iter {
+            *latest_status = Some(status);
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -607,12 +603,16 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let allocator_file = File::from(fds.remove(0));
     let sigverify_scheduler_queue_file = File::from(fds.remove(0));
+    let core_scheduler_status_queue_file = File::from(fds.remove(0));
     let scheduler_to_worker_files: Vec<File> = fds.drain(0..num_workers).map(File::from).collect();
     let worker_to_scheduler_files: Vec<File> = fds.into_iter().map(File::from).collect();
 
     let allocator = Allocator::join(&allocator_file)?;
     let sigverify_scheduler_queue = unsafe {
         MpmcConsumer::<SigverifySchedulerMessage>::join(&sigverify_scheduler_queue_file)?
+    };
+    let core_scheduler_status_queue = unsafe {
+        MpmcConsumer::<CoreSchedulerStatusMessage>::join(&core_scheduler_status_queue_file)?
     };
     let mut scheduler_to_worker_queues: Vec<SpscProducer<SchedulerToWorkerMessage>> =
         scheduler_to_worker_files
@@ -628,16 +628,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown_requested))?;
 
-    let mut next_stats = Instant::now() + Duration::from_secs(1);
     let mut stats = SchedulerStats::default();
     let mut round_robin_worker = 0usize;
     let mut priority_queue: PriorityQueue = BinaryHeap::with_capacity(QUEUE_CAPACITY_TXS);
     let mut next_priority_index: u64 = u64::MAX;
     let mut thread_aware_locks = ThreadAwareAccountLocks::new(num_workers);
     let mut scratch = SchedulerScratch::new(num_workers);
+    let mut latest_core_status: Option<CoreSchedulerStatusMessage> = None;
+    let mut observed_status_slot: Option<u64> = None;
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
+        drain_core_status_queue(&core_scheduler_status_queue, &mut latest_core_status);
+        if let Some(status) = latest_core_status {
+            match observed_status_slot {
+                None => observed_status_slot = Some(status.slot),
+                Some(previous_slot) if previous_slot != status.slot => {
+                    print_slot_stats(&allocator, priority_queue.len(), &mut stats, previous_slot);
+                    observed_status_slot = Some(status.slot);
+                }
+                Some(_) => {}
+            }
+        }
         drain_input(
             &sigverify_scheduler_queue,
             &allocator,
@@ -662,8 +674,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut thread_aware_locks,
             &mut stats,
         );
-        maybe_print_stats(&mut next_stats, &allocator, priority_queue.len(), &mut stats);
-
         std::hint::spin_loop();
     }
     Ok(())

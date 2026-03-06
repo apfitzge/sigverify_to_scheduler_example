@@ -317,14 +317,20 @@ pub fn monitor_processes(
                 && status_print_deadline.is_some_and(|deadline| Instant::now() >= deadline)
                 && !shutdown_due_to_sigint
             {
-                println!("[CORE] process_statuses: {}", process_status_summary(processes));
+                println!(
+                    "[CORE] process_statuses: {}",
+                    process_status_summary(processes)
+                );
                 pending_status_print = false;
                 status_print_deadline = None;
             }
 
             if all_processes_exited(processes) {
                 if pending_status_print || shutdown_due_to_sigint {
-                    println!("[CORE] process_statuses: {}", process_status_summary(processes));
+                    println!(
+                        "[CORE] process_statuses: {}",
+                        process_status_summary(processes)
+                    );
                 }
                 break;
             }
@@ -453,7 +459,10 @@ fn parse_affinity_mask(mask: &str) -> Result<[u8; AFFINITY_SET_BYTES], Box<dyn E
     Ok(set)
 }
 
-fn parse_cpu_list_mask(mask: &str, set: &mut [u8; AFFINITY_SET_BYTES]) -> Result<(), Box<dyn Error>> {
+fn parse_cpu_list_mask(
+    mask: &str,
+    set: &mut [u8; AFFINITY_SET_BYTES],
+) -> Result<(), Box<dyn Error>> {
     for part in mask.split(',') {
         let token = part.trim();
         if token.is_empty() {
@@ -476,7 +485,10 @@ fn parse_cpu_list_mask(mask: &str, set: &mut [u8; AFFINITY_SET_BYTES]) -> Result
     Ok(())
 }
 
-fn parse_numeric_mask(mask: &str, set: &mut [u8; AFFINITY_SET_BYTES]) -> Result<(), Box<dyn Error>> {
+fn parse_numeric_mask(
+    mask: &str,
+    set: &mut [u8; AFFINITY_SET_BYTES],
+) -> Result<(), Box<dyn Error>> {
     if let Some(hex) = mask.strip_prefix("0x").or_else(|| mask.strip_prefix("0X")) {
         parse_hex_mask(hex, set)
     } else if mask.bytes().all(|b| b.is_ascii_digit()) {

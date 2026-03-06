@@ -3,7 +3,7 @@ use rts_alloc::Allocator;
 use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
 use shaq::mpmc::{Producer as MpmcProducer, minimum_file_size as mpmc_minimum_file_size};
 use shaq::spsc::{Producer as SpscProducer, minimum_file_size as spsc_minimum_file_size};
-use sigverify_scheduler_types::SigverifySchedulerMessage;
+use sigverify_scheduler_types::{CoreSchedulerStatusMessage, SigverifySchedulerMessage};
 use std::error::Error;
 use std::ffi::CString;
 use std::fs::File;
@@ -22,6 +22,11 @@ pub struct IngressSigverifyQueueRegion {
 pub struct SigverifySchedulerQueueRegion {
     pub file: File,
     _producer: MpmcProducer<SigverifySchedulerMessage>,
+}
+
+pub struct CoreSchedulerStatusQueueRegion {
+    pub file: File,
+    _producer: MpmcProducer<CoreSchedulerStatusMessage>,
 }
 
 pub struct SchedulerWorkerQueueSet<T> {
@@ -99,6 +104,26 @@ impl SigverifySchedulerQueueRegion {
         let file = create_memfd(SIGVERIFY_SCHEDULER_QUEUE_MEMFD_NAME)?;
         let producer =
             unsafe { MpmcProducer::<SigverifySchedulerMessage>::create(&file, file_size_bytes)? };
+
+        Ok(Self {
+            file,
+            _producer: producer,
+        })
+    }
+}
+
+impl CoreSchedulerStatusQueueRegion {
+    pub fn create(requested_elements: usize) -> Result<Self, Box<dyn Error>> {
+        const CORE_SCHEDULER_STATUS_QUEUE_MEMFD_NAME: &str = "core-scheduler-status-mpmc";
+
+        let capacity_elements =
+            normalize_queue_capacity(requested_elements, "scheduler.output_queue_size")?;
+        let file_size_bytes =
+            mpmc_minimum_file_size::<CoreSchedulerStatusMessage>(capacity_elements);
+
+        let file = create_memfd(CORE_SCHEDULER_STATUS_QUEUE_MEMFD_NAME)?;
+        let producer =
+            unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::create(&file, file_size_bytes)? };
 
         Ok(Self {
             file,

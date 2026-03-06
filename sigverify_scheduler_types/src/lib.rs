@@ -16,3 +16,11 @@ pub struct SigverifySchedulerMessage {
     /// Length of packet in allocator region.
     pub packet_length: u16,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CoreSchedulerStatusMessage {
+    pub slot: u64,
+    pub percent: u8,
+    pub leader_status: u8,
+}
