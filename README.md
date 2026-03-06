@@ -38,6 +38,27 @@ flowchart LR
   WORKERS -->|work complete| SCHED
 ```
 
+## Shared Memory Setup and FD Brokering
+
+This runs per **generation** (one generation = one launched set of child processes and shared-memory regions).
+
+1. `core` starts a generation by creating a UDS listener and all memfd-backed shared memory regions (allocator + queues).
+2. `core` spawns `ingress`, `sigverify`, and `scheduler` for that generation.
+3. Each child process connects to `core` over UDS.
+4. `core` reads peer credentials (PID) and maps each connection to a process role.
+5. `core` sends role-specific file descriptors with `SCM_RIGHTS`:
+- `ingress`: allocator + ingress->sigverify queue.
+- `sigverify`: allocator + ingress->sigverify queue + replay->sigverify queue + sigverify->scheduler queue.
+- `scheduler`: allocator + sigverify->scheduler queue + core->scheduler status queues + scheduler/worker queues.
+6. Each process joins its shared memory structures from the received FDs and starts processing.
+
+Generation restart/crash behavior:
+
+1. `core` continuously monitors child process liveness.
+2. If a child exits/crashes (or a restart is requested), `core` marks generation end, signals shutdown to children, and waits for termination.
+3. `core` starts a new generation: re-creates fresh shared memory regions, respawns children, and re-brokers FDs over UDS.
+4. This repeats for every detected restart event until full shutdown.
+
 ## Data Planes
 
 Allocator usage across data planes:
