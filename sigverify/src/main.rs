@@ -180,11 +180,13 @@ fn run_sigverify_thread(
     let scheduler_queue =
         unsafe { MpmcProducer::<SigverifySchedulerMessage>::join(&scheduler_queue_file)? };
 
-    let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
+    let mut must_deliver = Vec::with_capacity(BATCH_SIZE);
+    let mut best_effort_batch = Vec::with_capacity(BATCH_SIZE);
     let mut ingress_batch = [EMPTY_INGRESS_MESSAGE; BATCH_SIZE];
     let mut did_work = false;
     while !shutdown_requested.load(Ordering::Relaxed) {
-        outgoing_batch.clear();
+        must_deliver.clear();
+        best_effort_batch.clear();
         let ingress_batch_len = {
             let mut copied = 0usize;
             if let Some(batch_iter) = ingress_queue.try_read_batch(BATCH_SIZE) {
@@ -209,25 +211,50 @@ fn run_sigverify_thread(
                 continue;
             }
 
-            outgoing_batch.push(SigverifySchedulerMessage {
+            let outgoing = SigverifySchedulerMessage {
                 flags: message.flags,
                 src_addr: message.src_addr,
                 packet_offset: message.packet_offset,
                 packet_length: message.packet_length,
                 slot: message.slot,
                 index: message.index,
-            });
+            };
+            if message.slot != u64::MAX {
+                must_deliver.push(outgoing);
+            } else {
+                best_effort_batch.push(outgoing);
+            }
         }
 
-        if !outgoing_batch.is_empty() {
-            if scheduler_queue.try_write_slice(&outgoing_batch) {
-                passed_txs.fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
+        if !must_deliver.is_empty() {
+            let mut sent_must_deliver = 0u64;
+            for message in &must_deliver {
+                while !shutdown_requested.load(Ordering::Relaxed) {
+                    if scheduler_queue.try_write_slice(std::slice::from_ref(message)) {
+                        sent_must_deliver += 1;
+                        did_work = true;
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if shutdown_requested.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if sent_must_deliver > 0 {
+                passed_txs.fetch_add(sent_must_deliver, Ordering::Relaxed);
+            }
+        }
+
+        if !best_effort_batch.is_empty() {
+            if scheduler_queue.try_write_slice(&best_effort_batch) {
+                passed_txs.fetch_add(best_effort_batch.len() as u64, Ordering::Relaxed);
                 did_work = true;
             } else {
                 // Drop-on-full to avoid blocking ingress draining when scheduler is saturated.
                 dropped_due_scheduler_capacity
-                    .fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
-                for message in &outgoing_batch {
+                    .fetch_add(best_effort_batch.len() as u64, Ordering::Relaxed);
+                for message in &best_effort_batch {
                     unsafe { allocator.free_offset(message.packet_offset as usize) };
                 }
             }
