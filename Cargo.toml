@@ -5,6 +5,7 @@ members = [
     "sigverify",
     "ingress",
     "affinity",
+    "transaction_generator",
     "transaction_view",
     "ingress_sigverify_types",
     "sigverify_scheduler_types",
@@ -25,6 +26,7 @@ sigverify_scheduler_types = { path = "sigverify_scheduler_types" }
 scheduler_worker_types = { path = "scheduler_worker_types" }
 affinity = { path = "affinity" }
 transaction_view = { path = "transaction_view" }
+transaction_generator = { path = "transaction_generator" }
 solana-transaction = { version = "4.0.0", features = ["wincode", "verify"] }
 solana-message = "4.0.0"
 solana-keypair = "3.1.0"

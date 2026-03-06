@@ -14,3 +14,4 @@ signal-hook = { workspace = true }
 ingress_sigverify_types = { workspace = true }
 sigverify_scheduler_types = { workspace = true }
 scheduler_worker_types = { workspace = true }
+transaction_generator = { workspace = true }
