@@ -39,6 +39,8 @@ struct IngressRuntimeConfig {
     num_threads: usize,
     #[serde(default = "default_keypair_pool_size")]
     keypair_pool_size: usize,
+    #[serde(default = "default_max_outstanding_allocation_bytes")]
+    max_outstanding_allocation_bytes: u64,
 }
 
 fn default_cadence_interval_ns() -> u64 {
@@ -53,12 +55,17 @@ fn default_keypair_pool_size() -> usize {
     64
 }
 
+fn default_max_outstanding_allocation_bytes() -> u64 {
+    u64::MAX
+}
+
 impl Default for IngressRuntimeConfig {
     fn default() -> Self {
         Self {
             cadence_interval_ns: default_cadence_interval_ns(),
             num_threads: default_num_threads(),
             keypair_pool_size: default_keypair_pool_size(),
+            max_outstanding_allocation_bytes: default_max_outstanding_allocation_bytes(),
         }
     }
 }
@@ -147,6 +154,9 @@ fn load_runtime_config(
     if config.keypair_pool_size == 0 {
         return Err("keypair_pool_size must be greater than zero".into());
     }
+    if config.max_outstanding_allocation_bytes == 0 {
+        return Err("max_outstanding_allocation_bytes must be greater than zero".into());
+    }
     Ok(config)
 }
 
@@ -165,6 +175,7 @@ fn run_ingress_thread(
     queue_fd: OwnedFd,
     cadence_interval_ns: u64,
     keypair_pool_size: usize,
+    max_outstanding_allocation_bytes: u64,
     sent_messages: Arc<AtomicU64>,
     dropped_messages: Arc<AtomicU64>,
     outstanding_allocations_by_thread: Arc<Vec<AtomicU64>>,
@@ -195,10 +206,8 @@ fn run_ingress_thread(
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         allocator.clean_remote_free_lists();
-        outstanding_allocations_by_thread[thread_index].store(
-            allocator.outstanding_allocation_bytes() as u64,
-            Ordering::Relaxed,
-        );
+        let outstanding = allocator.outstanding_allocation_bytes() as u64;
+        outstanding_allocations_by_thread[thread_index].store(outstanding, Ordering::Relaxed);
 
         let now = Instant::now();
         let use_previous_batch = now >= next_tick && !previous_batch_payloads.is_empty();
@@ -208,10 +217,20 @@ fn run_ingress_thread(
             }
         }
 
+        if outstanding >= max_outstanding_allocation_bytes {
+            next_tick += tick;
+            continue;
+        }
+
         allocated_ptrs.clear();
         messages.clear();
         if use_previous_batch {
             for packet in &previous_batch_payloads {
+                if allocator.outstanding_allocation_bytes() as u64
+                    >= max_outstanding_allocation_bytes
+                {
+                    break;
+                }
                 let packet_length = packet.len();
                 let Some(ptr) = allocator.allocate(packet_length as u32) else {
                     allocator.clean_remote_free_lists();
@@ -237,6 +256,11 @@ fn run_ingress_thread(
         } else {
             generated_batch_payloads.clear();
             for _ in 0..BATCH_SIZE {
+                if allocator.outstanding_allocation_bytes() as u64
+                    >= max_outstanding_allocation_bytes
+                {
+                    break;
+                }
                 let from_keypair = &keypairs[(next_destination as usize) % keypairs.len()];
                 let destination = destination_address(next_destination);
                 next_destination = next_destination.wrapping_add(1);
@@ -307,6 +331,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let runtime_config = load_runtime_config(args.config.as_ref())?;
     let allowed_cpu_ids = get_allowed_cpu_ids()?;
     let worker_cpu_ids = select_worker_cpu_ids(runtime_config.num_threads, &allowed_cpu_ids)?;
+    let num_threads_u64 =
+        u64::try_from(runtime_config.num_threads).map_err(|_| "num_threads too large")?;
+    let per_thread_limit = runtime_config.max_outstanding_allocation_bytes / num_threads_u64;
+    let per_thread_remainder = runtime_config.max_outstanding_allocation_bytes % num_threads_u64;
 
     let stream = connect_uds(&args.uds_path)?;
     let fds = recv_fds(stream.as_raw_fd())?;
@@ -335,6 +363,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let thread_queue_fd = dup_fd(queue_fd.as_raw_fd())?;
         let cadence_interval_ns = runtime_config.cadence_interval_ns;
         let keypair_pool_size = runtime_config.keypair_pool_size;
+        let max_outstanding_allocation_bytes =
+            per_thread_limit + u64::from(thread_index < per_thread_remainder as usize);
         let worker_cpu_id = worker_cpu_ids[thread_index];
         handles.push(std::thread::spawn(move || {
             run_ingress_thread(
@@ -344,6 +374,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 thread_queue_fd,
                 cadence_interval_ns,
                 keypair_pool_size,
+                max_outstanding_allocation_bytes,
                 worker_sent_messages,
                 worker_dropped_messages,
                 worker_outstanding_allocations,

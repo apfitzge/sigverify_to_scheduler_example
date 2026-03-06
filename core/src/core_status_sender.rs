@@ -12,7 +12,7 @@ use transaction_generator::build_default_transfer_template;
 
 pub fn spawn_core_scheduler_status_sender(
     core_scheduler_status_queue_fd: RawFd,
-    tvu_allocator_fd: RawFd,
+    allocator_fd: RawFd,
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, Box<dyn Error>> {
     const PREPARED_TXS_PER_NON_LEADER_SLOT: usize = 16 * 1024;
@@ -20,14 +20,14 @@ pub fn spawn_core_scheduler_status_sender(
     const PUSH_INTERVAL: Duration = Duration::from_millis(100);
 
     let queue_fd = dup_fd(core_scheduler_status_queue_fd)?;
-    let allocator_fd = dup_fd(tvu_allocator_fd)?;
+    let allocator_fd = dup_fd(allocator_fd)?;
     let handle = std::thread::spawn(move || {
         let queue_file = File::from(queue_fd);
         let queue = unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::join(&queue_file) }
             .expect("core status sender failed to join core->scheduler status queue");
         let allocator_file = File::from(allocator_fd);
-        let allocator = Allocator::join(&allocator_file)
-            .expect("core status sender failed to join tvu allocator");
+        let allocator =
+            Allocator::join(&allocator_file).expect("core status sender failed to join allocator");
         let template = build_default_transfer_template()
             .expect("core status sender failed to build default transfer template");
         let mut prepared_offsets: Vec<usize> = Vec::with_capacity(PREPARED_TXS_PER_NON_LEADER_SLOT);

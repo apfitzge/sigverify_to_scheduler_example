@@ -1,7 +1,6 @@
 uds_path = "/tmp/orchestrator.sock"
 
-tpu_allocator_size = 32212254720
-tvu_allocator_size = 32212254720
+allocator_size = 32212254720
 
 [ingress]
 capture_stdio = true
