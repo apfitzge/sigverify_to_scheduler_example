@@ -43,6 +43,7 @@ pub fn dispatch_initial_fds(
     processes: &mut [TrackedProcess],
     allocator_fd: RawFd,
     ingress_queue_fd: RawFd,
+    replay_sigverify_queue_fd: RawFd,
     sigverify_scheduler_queue_fd: RawFd,
     core_scheduler_status_queue_fd: RawFd,
     slot_verification_queue_fd: RawFd,
@@ -82,7 +83,12 @@ pub fn dispatch_initial_fds(
                     "sigverify" => {
                         send_fds(
                             stream.as_raw_fd(),
-                            &[allocator_fd, ingress_queue_fd, sigverify_scheduler_queue_fd],
+                            &[
+                                allocator_fd,
+                                ingress_queue_fd,
+                                replay_sigverify_queue_fd,
+                                sigverify_scheduler_queue_fd,
+                            ],
                             &[1],
                         )?;
                     }

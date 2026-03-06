@@ -12,7 +12,7 @@ binary = "./target/release-with-debug/ingress"
 config_path = "./example_ingress_config.toml"
 
 [sigverify]
-capture_stdio = false
+capture_stdio = true
 output_queue_size = 8388608
 core_affinity_mask = "0x1FFFFFE0000"
 

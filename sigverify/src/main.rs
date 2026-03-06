@@ -53,7 +53,7 @@ fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
     };
 
     let control_len =
-        unsafe { libc::CMSG_SPACE((3 * std::mem::size_of::<RawFd>()) as u32) as usize };
+        unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) as usize };
     let mut control = vec![0u8; control_len];
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -88,10 +88,10 @@ fn recv_fds(stream_fd: RawFd) -> Result<Vec<OwnedFd>, Box<dyn Error>> {
         }
     }
 
-    if fds.len() < 3 {
-        return Err(format!("expected at least 3 fds, got {}", fds.len()).into());
+    if fds.len() < 4 {
+        return Err(format!("expected at least 4 fds, got {}", fds.len()).into());
     }
-    fds.truncate(3);
+    fds.truncate(4);
     Ok(fds)
 }
 
@@ -149,10 +149,84 @@ fn verify_packet_signature(packet_bytes: &[u8]) -> bool {
         .is_ok()
 }
 
+fn process_ingress_batch(
+    allocator: &FreeOnlyAllocator,
+    scheduler_queue: &MpmcProducer<SigverifySchedulerMessage>,
+    source_batch: &[IngressSigverifyMessage],
+    must_send: bool,
+    outgoing_batch: &mut Vec<SigverifySchedulerMessage>,
+    passed_txs: &AtomicU64,
+    rejected_txs: &AtomicU64,
+    dropped_due_scheduler_capacity: &AtomicU64,
+    shutdown_requested: &AtomicBool,
+) -> bool {
+    let mut did_work = false;
+    outgoing_batch.clear();
+
+    for message in source_batch {
+        let packet_ptr = unsafe { allocator.ptr_from_offset(message.packet_offset as usize) };
+        let packet_len = message.packet_length as usize;
+        let packet_bytes = unsafe { std::slice::from_raw_parts(packet_ptr.as_ptr(), packet_len) };
+        let verified = verify_packet_signature(packet_bytes);
+
+        if !verified {
+            unsafe { allocator.free_offset(message.packet_offset as usize) };
+            rejected_txs.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let outgoing = SigverifySchedulerMessage {
+            flags: message.flags,
+            src_addr: message.src_addr,
+            packet_offset: message.packet_offset,
+            packet_length: message.packet_length,
+            slot: message.slot,
+            index: message.index,
+        };
+        outgoing_batch.push(outgoing);
+    }
+
+    if must_send && !outgoing_batch.is_empty() {
+        let mut sent_must_deliver = 0u64;
+        for message in outgoing_batch.iter() {
+            while !shutdown_requested.load(Ordering::Relaxed) {
+                if scheduler_queue.try_write_slice(std::slice::from_ref(message)) {
+                    sent_must_deliver += 1;
+                    did_work = true;
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if shutdown_requested.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        if sent_must_deliver > 0 {
+            passed_txs.fetch_add(sent_must_deliver, Ordering::Relaxed);
+        }
+    }
+
+    if !must_send && !outgoing_batch.is_empty() {
+        if scheduler_queue.try_write_slice(outgoing_batch) {
+            passed_txs.fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
+            did_work = true;
+        } else {
+            dropped_due_scheduler_capacity
+                .fetch_add(outgoing_batch.len() as u64, Ordering::Relaxed);
+            for message in outgoing_batch.iter() {
+                unsafe { allocator.free_offset(message.packet_offset as usize) };
+            }
+        }
+    }
+
+    did_work
+}
+
 fn run_sigverify_thread(
     worker_cpu_id: usize,
     allocator_fd: OwnedFd,
     ingress_queue_fd: OwnedFd,
+    replay_queue_fd: OwnedFd,
     scheduler_queue_fd: OwnedFd,
     passed_txs: Arc<AtomicU64>,
     rejected_txs: Arc<AtomicU64>,
@@ -160,110 +234,65 @@ fn run_sigverify_thread(
     shutdown_requested: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     const BATCH_SIZE: usize = 64;
-    const EMPTY_INGRESS_MESSAGE: IngressSigverifyMessage = IngressSigverifyMessage {
-        flags: 0,
-        src_addr: [0u8; 16],
-        packet_offset: 0,
-        packet_length: 0,
-        slot: u64::MAX,
-        index: u64::MAX,
-    };
     pin_current_thread_to_cpu(worker_cpu_id)?;
 
     let allocator_file = File::from(allocator_fd);
     let ingress_queue_file = File::from(ingress_queue_fd);
+    let replay_queue_file = File::from(replay_queue_fd);
     let scheduler_queue_file = File::from(scheduler_queue_fd);
 
     let allocator = FreeOnlyAllocator::join(&allocator_file)?;
     let ingress_queue =
         unsafe { MpmcConsumer::<IngressSigverifyMessage>::join(&ingress_queue_file)? };
+    let replay_queue =
+        unsafe { MpmcConsumer::<IngressSigverifyMessage>::join(&replay_queue_file)? };
     let scheduler_queue =
         unsafe { MpmcProducer::<SigverifySchedulerMessage>::join(&scheduler_queue_file)? };
 
-    let mut must_deliver = Vec::with_capacity(BATCH_SIZE);
-    let mut best_effort_batch = Vec::with_capacity(BATCH_SIZE);
-    let mut ingress_batch = [EMPTY_INGRESS_MESSAGE; BATCH_SIZE];
-    let mut did_work = false;
+    let mut outgoing_batch = Vec::with_capacity(BATCH_SIZE);
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
     while !shutdown_requested.load(Ordering::Relaxed) {
-        must_deliver.clear();
-        best_effort_batch.clear();
-        let ingress_batch_len = {
-            let mut copied = 0usize;
+        batch.clear();
+        if let Some(batch_iter) = replay_queue.try_read_batch(BATCH_SIZE) {
+            batch.extend(batch_iter);
+        }
+
+        let did_work = if !batch.is_empty() {
+            process_ingress_batch(
+                &allocator,
+                &scheduler_queue,
+                &batch,
+                true,
+                &mut outgoing_batch,
+                passed_txs.as_ref(),
+                rejected_txs.as_ref(),
+                dropped_due_scheduler_capacity.as_ref(),
+                shutdown_requested.as_ref(),
+            )
+        } else {
+            batch.clear();
             if let Some(batch_iter) = ingress_queue.try_read_batch(BATCH_SIZE) {
-                for message in batch_iter {
-                    ingress_batch[copied] = message;
-                    copied += 1;
-                }
+                batch.extend(batch_iter);
             }
-            copied
+            if batch.is_empty() {
+                false
+            } else {
+                process_ingress_batch(
+                    &allocator,
+                    &scheduler_queue,
+                    &batch,
+                    false,
+                    &mut outgoing_batch,
+                    passed_txs.as_ref(),
+                    rejected_txs.as_ref(),
+                    dropped_due_scheduler_capacity.as_ref(),
+                    shutdown_requested.as_ref(),
+                )
+            }
         };
-
-        for message in &ingress_batch[..ingress_batch_len] {
-            let packet_ptr = unsafe { allocator.ptr_from_offset(message.packet_offset as usize) };
-            let packet_len = message.packet_length as usize;
-            let packet_bytes =
-                unsafe { std::slice::from_raw_parts(packet_ptr.as_ptr(), packet_len) };
-            let verified = verify_packet_signature(packet_bytes);
-
-            if !verified {
-                unsafe { allocator.free_offset(message.packet_offset as usize) };
-                rejected_txs.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
-            let outgoing = SigverifySchedulerMessage {
-                flags: message.flags,
-                src_addr: message.src_addr,
-                packet_offset: message.packet_offset,
-                packet_length: message.packet_length,
-                slot: message.slot,
-                index: message.index,
-            };
-            if message.slot != u64::MAX {
-                must_deliver.push(outgoing);
-            } else {
-                best_effort_batch.push(outgoing);
-            }
-        }
-
-        if !must_deliver.is_empty() {
-            let mut sent_must_deliver = 0u64;
-            for message in &must_deliver {
-                while !shutdown_requested.load(Ordering::Relaxed) {
-                    if scheduler_queue.try_write_slice(std::slice::from_ref(message)) {
-                        sent_must_deliver += 1;
-                        did_work = true;
-                        break;
-                    }
-                    std::hint::spin_loop();
-                }
-                if shutdown_requested.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            if sent_must_deliver > 0 {
-                passed_txs.fetch_add(sent_must_deliver, Ordering::Relaxed);
-            }
-        }
-
-        if !best_effort_batch.is_empty() {
-            if scheduler_queue.try_write_slice(&best_effort_batch) {
-                passed_txs.fetch_add(best_effort_batch.len() as u64, Ordering::Relaxed);
-                did_work = true;
-            } else {
-                // Drop-on-full to avoid blocking ingress draining when scheduler is saturated.
-                dropped_due_scheduler_capacity
-                    .fetch_add(best_effort_batch.len() as u64, Ordering::Relaxed);
-                for message in &best_effort_batch {
-                    unsafe { allocator.free_offset(message.packet_offset as usize) };
-                }
-            }
-        }
-
         if !did_work {
             std::hint::spin_loop();
         }
-        did_work = false;
     }
 
     Ok(())
@@ -281,6 +310,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut fds_iter = fds.into_iter();
     let allocator_fd = fds_iter.next().ok_or("missing allocator fd")?;
     let ingress_queue_fd = fds_iter.next().ok_or("missing ingress queue fd")?;
+    let replay_queue_fd = fds_iter.next().ok_or("missing replay queue fd")?;
     let scheduler_queue_fd = fds_iter
         .next()
         .ok_or("missing sigverify->scheduler queue fd")?;
@@ -300,6 +330,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let worker_dropped_due_scheduler_capacity = Arc::clone(&dropped_due_scheduler_capacity);
         let thread_allocator_fd = dup_fd(allocator_fd.as_raw_fd())?;
         let thread_ingress_queue_fd = dup_fd(ingress_queue_fd.as_raw_fd())?;
+        let thread_replay_queue_fd = dup_fd(replay_queue_fd.as_raw_fd())?;
         let thread_scheduler_queue_fd = dup_fd(scheduler_queue_fd.as_raw_fd())?;
         let worker_cpu_id = worker_cpu_ids[thread_index];
 
@@ -308,6 +339,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 worker_cpu_id,
                 thread_allocator_fd,
                 thread_ingress_queue_fd,
+                thread_replay_queue_fd,
                 thread_scheduler_queue_fd,
                 worker_passed_txs,
                 worker_rejected_txs,

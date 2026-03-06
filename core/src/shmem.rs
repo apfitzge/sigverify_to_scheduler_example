@@ -20,6 +20,11 @@ pub struct IngressSigverifyQueueRegion {
     _producer: MpmcProducer<IngressSigverifyMessage>,
 }
 
+pub struct ReplaySigverifyQueueRegion {
+    pub file: File,
+    _producer: MpmcProducer<IngressSigverifyMessage>,
+}
+
 pub struct SigverifySchedulerQueueRegion {
     pub file: File,
     _producer: MpmcProducer<SigverifySchedulerMessage>,
@@ -93,6 +98,25 @@ impl IngressSigverifyQueueRegion {
         let file_size_bytes = mpmc_minimum_file_size::<IngressSigverifyMessage>(capacity_elements);
 
         let file = create_memfd(INGRESS_SIGVERIFY_QUEUE_MEMFD_NAME)?;
+        let producer =
+            unsafe { MpmcProducer::<IngressSigverifyMessage>::create(&file, file_size_bytes)? };
+
+        Ok(Self {
+            file,
+            _producer: producer,
+        })
+    }
+}
+
+impl ReplaySigverifyQueueRegion {
+    pub fn create(requested_elements: usize) -> Result<Self, Box<dyn Error>> {
+        const REPLAY_SIGVERIFY_QUEUE_MEMFD_NAME: &str = "core-replay-sigverify-mpmc";
+
+        let capacity_elements =
+            normalize_queue_capacity(requested_elements, "sigverify.output_queue_size")?;
+        let file_size_bytes = mpmc_minimum_file_size::<IngressSigverifyMessage>(capacity_elements);
+
+        let file = create_memfd(REPLAY_SIGVERIFY_QUEUE_MEMFD_NAME)?;
         let producer =
             unsafe { MpmcProducer::<IngressSigverifyMessage>::create(&file, file_size_bytes)? };
 

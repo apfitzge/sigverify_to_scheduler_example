@@ -43,7 +43,7 @@ impl Default for SlotReplayState {
 
 struct SenderRuntime {
     status_queue: MpmcProducer<CoreSchedulerStatusMessage>,
-    ingress_sigverify_queue: MpmcProducer<IngressSigverifyMessage>,
+    replay_sigverify_queue: MpmcProducer<IngressSigverifyMessage>,
     slot_verification_queue: SpscProducer<SlotVerificationMessage>,
     allocator: Allocator,
     template_bytes: Vec<u8>,
@@ -53,7 +53,7 @@ struct SenderRuntime {
 pub fn spawn_core_scheduler_status_sender(
     core_scheduler_status_queue_fd: RawFd,
     allocator_fd: RawFd,
-    ingress_sigverify_queue_fd: RawFd,
+    replay_sigverify_queue_fd: RawFd,
     slot_verification_queue_fd: RawFd,
     slot_replay_complete_queue_fd: RawFd,
     recovery: CoreStatusRecoveryState,
@@ -61,7 +61,7 @@ pub fn spawn_core_scheduler_status_sender(
 ) -> Result<JoinHandle<CoreStatusRecoveryState>, Box<dyn Error>> {
     let status_queue_fd = dup_fd(core_scheduler_status_queue_fd)?;
     let allocator_fd = dup_fd(allocator_fd)?;
-    let ingress_sigverify_queue_fd = dup_fd(ingress_sigverify_queue_fd)?;
+    let replay_sigverify_queue_fd = dup_fd(replay_sigverify_queue_fd)?;
     let slot_verification_queue_fd = dup_fd(slot_verification_queue_fd)?;
     let slot_replay_complete_queue_fd = dup_fd(slot_replay_complete_queue_fd)?;
 
@@ -69,7 +69,7 @@ pub fn spawn_core_scheduler_status_sender(
         let mut runtime = create_runtime(
             status_queue_fd,
             allocator_fd,
-            ingress_sigverify_queue_fd,
+            replay_sigverify_queue_fd,
             slot_verification_queue_fd,
             recovery,
         );
@@ -146,7 +146,7 @@ pub fn spawn_core_scheduler_status_sender(
 fn create_runtime(
     status_queue_fd: OwnedFd,
     allocator_fd: OwnedFd,
-    ingress_sigverify_queue_fd: OwnedFd,
+    replay_sigverify_queue_fd: OwnedFd,
     slot_verification_queue_fd: OwnedFd,
     recovery: CoreStatusRecoveryState,
 ) -> SenderRuntime {
@@ -155,10 +155,10 @@ fn create_runtime(
         unsafe { MpmcProducer::<CoreSchedulerStatusMessage>::join(&status_queue_file) }
             .expect("core status sender failed to join core->scheduler status queue");
 
-    let ingress_sigverify_queue_file = File::from(ingress_sigverify_queue_fd);
-    let ingress_sigverify_queue =
-        unsafe { MpmcProducer::<IngressSigverifyMessage>::join(&ingress_sigverify_queue_file) }
-            .expect("core status sender failed to join ingress->sigverify queue");
+    let replay_sigverify_queue_file = File::from(replay_sigverify_queue_fd);
+    let replay_sigverify_queue =
+        unsafe { MpmcProducer::<IngressSigverifyMessage>::join(&replay_sigverify_queue_file) }
+            .expect("core status sender failed to join replay->sigverify queue");
 
     let slot_verification_queue_file = File::from(slot_verification_queue_fd);
     let slot_verification_queue =
@@ -174,7 +174,7 @@ fn create_runtime(
 
     SenderRuntime {
         status_queue,
-        ingress_sigverify_queue,
+        replay_sigverify_queue,
         slot_verification_queue,
         allocator,
         template_bytes: template.serialized_tx,
@@ -256,7 +256,7 @@ fn try_send_slot_to_sigverify(runtime: &mut SenderRuntime, slot: u64, tx_count: 
         }
 
         if !runtime
-            .ingress_sigverify_queue
+            .replay_sigverify_queue
             .try_write_slice(&chunk_messages)
         {
             for offset in chunk_offsets {

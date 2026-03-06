@@ -6,8 +6,8 @@ use crate::process::{
 };
 use crate::shmem::{
     AllocatorRegion, CoreSchedulerStatusQueueRegion, IngressSigverifyQueueRegion,
-    SchedulerWorkerQueueSet, SigverifySchedulerQueueRegion, SlotReplayCompleteQueueRegion,
-    SlotVerificationQueueRegion,
+    ReplaySigverifyQueueRegion, SchedulerWorkerQueueSet, SigverifySchedulerQueueRegion,
+    SlotReplayCompleteQueueRegion, SlotVerificationQueueRegion,
 };
 use crate::uds::{UdsListenerGuard, dispatch_initial_fds};
 use scheduler_worker_types::{SchedulerToWorkerMessage, WorkerToSchdulerMessage};
@@ -90,6 +90,7 @@ struct GenerationResources {
     uds_listener: UdsListenerGuard,
     allocator_region: AllocatorRegion,
     ingress_sigverify_queue_region: IngressSigverifyQueueRegion,
+    replay_sigverify_queue_region: ReplaySigverifyQueueRegion,
     sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion,
     core_scheduler_status_queue_region: CoreSchedulerStatusQueueRegion,
     slot_verification_queue_region: SlotVerificationQueueRegion,
@@ -195,7 +196,7 @@ fn run_generation(
             .file
             .as_raw_fd(),
         resources.allocator_region.file.as_raw_fd(),
-        resources.ingress_sigverify_queue_region.file.as_raw_fd(),
+        resources.replay_sigverify_queue_region.file.as_raw_fd(),
         resources.slot_verification_queue_region.file.as_raw_fd(),
         resources.slot_replay_complete_queue_region.file.as_raw_fd(),
         std::mem::take(core_status_recovery_state),
@@ -209,6 +210,7 @@ fn run_generation(
             &mut processes,
             resources.allocator_region.file.as_raw_fd(),
             resources.ingress_sigverify_queue_region.file.as_raw_fd(),
+            resources.replay_sigverify_queue_region.file.as_raw_fd(),
             resources.sigverify_scheduler_queue_region.file.as_raw_fd(),
             resources
                 .core_scheduler_status_queue_region
@@ -251,6 +253,9 @@ fn create_generation_resources(config: &Config) -> Result<GenerationResources, B
         allocator_region: AllocatorRegion::create(config.allocator_size)?,
         ingress_sigverify_queue_region: IngressSigverifyQueueRegion::create(
             config.ingress.output_queue_size,
+        )?,
+        replay_sigverify_queue_region: ReplaySigverifyQueueRegion::create(
+            config.sigverify.output_queue_size,
         )?,
         sigverify_scheduler_queue_region: SigverifySchedulerQueueRegion::create(
             config.sigverify.output_queue_size,
