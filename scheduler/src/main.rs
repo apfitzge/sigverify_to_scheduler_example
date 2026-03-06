@@ -7,7 +7,8 @@ use scheduler_worker_types::{SchedulerToWorkerMessage, TransactionItem, WorkerTo
 use shaq::mpmc::Consumer as MpmcConsumer;
 use shaq::spsc::{Consumer as SpscConsumer, Producer as SpscProducer};
 use sigverify_scheduler_types::SigverifySchedulerMessage;
-use std::collections::BTreeMap;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::BinaryHeap;
 use std::error::Error;
 use std::fs::File;
 use std::mem::size_of;
@@ -29,19 +30,6 @@ struct Args {
     config: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct TransactionPriorityId {
-    priority: u64,
-    index: u64,
-}
-
-impl TransactionPriorityId {
-    const MAX: Self = Self {
-        priority: u64::MAX,
-        index: u64::MAX,
-    };
-}
-
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 enum ReceiptBehavior {
@@ -54,8 +42,9 @@ const INPUT_BATCH_SIZE: usize = 64;
 const DISPATCH_BATCH_SIZE_PER_WORKER: usize = 64;
 const QUEUE_CAPACITY_TXS: usize = 500_000;
 const BASE_FEE: u64 = 2_500;
-const MAX_DRAIN_BATCHES: usize = 4 * 1024;
-const MAX_SCHEDULE_DURATION: Duration = Duration::from_millis(1);
+const MAX_SCHEDULE_SELECTED_TXS: usize = 4 * 1024;
+const MAX_DRAIN_BATCHES: usize = MAX_SCHEDULE_SELECTED_TXS / INPUT_BATCH_SIZE;
+const MAX_SCHEDULE_ITERATIONS: usize = 8 * 1024;
 
 #[derive(Clone, Copy)]
 struct TransactionRegion {
@@ -72,21 +61,49 @@ impl From<&SigverifySchedulerMessage> for TransactionRegion {
     }
 }
 
-type PriorityQueue = BTreeMap<TransactionPriorityId, TransactionRegion>;
+#[derive(Clone, Copy)]
+struct QueuedTx {
+    priority_key: u128,
+    region: TransactionRegion,
+}
+
+impl PartialEq for QueuedTx {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority_key == other.priority_key
+    }
+}
+
+impl Eq for QueuedTx {}
+
+impl PartialOrd for QueuedTx {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for QueuedTx {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.priority_key.cmp(&other.priority_key)
+    }
+}
+
+type PriorityQueue = BinaryHeap<QueuedTx>;
 
 #[derive(Default)]
 struct SchedulerStats {
     packets_seen_per_sec: u64,
+    seen_message_bytes_per_sec: u64,
     packets_sent_per_sec: u64,
     packets_dropped_per_sec: u64,
+    lock_conflict_deferred_per_sec: u64,
     batches_sent_per_sec: u64,
     batches_received_back_per_sec: u64,
 }
 
 struct SchedulerScratch {
     input_batch: Vec<TransactionRegion>,
-    worker_batches: Vec<Vec<(TransactionPriorityId, TransactionRegion)>>,
-    selected_keys: Vec<TransactionPriorityId>,
+    worker_batches: Vec<Vec<QueuedTx>>,
+    deferred: Vec<QueuedTx>,
 }
 
 impl SchedulerScratch {
@@ -96,16 +113,16 @@ impl SchedulerScratch {
             worker_batches: (0..num_workers)
                 .map(|_| Vec::with_capacity(DISPATCH_BATCH_SIZE_PER_WORKER))
                 .collect(),
-            selected_keys: Vec::with_capacity(DISPATCH_BATCH_SIZE_PER_WORKER * num_workers),
+            deferred: Vec::with_capacity(DISPATCH_BATCH_SIZE_PER_WORKER * num_workers),
         }
     }
 
     fn clear(&mut self) {
         self.input_batch.clear();
+        self.deferred.clear();
         for batch in &mut self.worker_batches {
             batch.clear();
         }
-        self.selected_keys.clear();
     }
 }
 
@@ -210,14 +227,28 @@ fn transaction_view_from_message(
 fn select_thread_round_robin(
     schedulable_threads: ThreadSet,
     round_robin_worker: &mut usize,
+    worker_batches: &[Vec<QueuedTx>],
     num_workers: usize,
 ) -> ThreadId {
+    let mut best_thread: Option<(ThreadId, usize)> = None;
     for offset in 0..num_workers {
         let candidate = (*round_robin_worker + offset) % num_workers;
-        if schedulable_threads.contains(candidate) {
-            *round_robin_worker = (candidate + 1) % num_workers;
-            return candidate;
+        if !schedulable_threads.contains(candidate) {
+            continue;
         }
+
+        let candidate_load = worker_batches[candidate].len();
+        match best_thread {
+            Some((_, best_load)) if candidate_load >= best_load => {}
+            _ => {
+                best_thread = Some((candidate, candidate_load));
+            }
+        }
+    }
+
+    if let Some((selected, _)) = best_thread {
+        *round_robin_worker = (selected + 1) % num_workers;
+        return selected;
     }
 
     let selected = schedulable_threads
@@ -232,9 +263,7 @@ fn handle_received_packet(
     allocator: &Allocator,
     region: TransactionRegion,
     priority_queue: &mut PriorityQueue,
-    queued_txs: &mut usize,
     next_priority_index: &mut u64,
-    min_key_cache: &mut TransactionPriorityId,
     stats: &mut SchedulerStats,
 ) {
     match RECEIPT_BEHAVIOR {
@@ -243,19 +272,16 @@ fn handle_received_packet(
             let priority_fee = tx_view.priority_fee();
             let cu_limit = tx_view.compute_unit_limit() as u64;
             let priority = BASE_FEE.saturating_add(priority_fee) / cu_limit;
-            let priority_id = TransactionPriorityId {
-                priority,
-                index: *next_priority_index,
-            };
+            let priority_key = ((priority as u128) << 64) | (*next_priority_index as u128);
             *next_priority_index = next_priority_index.wrapping_sub(1);
             queue_push_with_capacity(
                 allocator,
                 priority_queue,
-                queued_txs,
-                min_key_cache,
                 stats,
-                priority_id,
-                region,
+                QueuedTx {
+                    priority_key,
+                    region,
+                },
             );
         }
         ReceiptBehavior::DropAllOnReceipt => {
@@ -269,50 +295,22 @@ fn handle_received_packet(
 fn queue_push_with_capacity(
     allocator: &Allocator,
     priority_queue: &mut PriorityQueue,
-    queued_txs: &mut usize,
-    min_key_cache: &mut TransactionPriorityId,
     stats: &mut SchedulerStats,
-    priority_id: TransactionPriorityId,
-    region: TransactionRegion,
+    queued_tx: QueuedTx,
 ) {
-    if *queued_txs < QUEUE_CAPACITY_TXS {
-        priority_queue.insert(priority_id, region);
-        *queued_txs += 1;
-        if priority_id < *min_key_cache {
-            *min_key_cache = priority_id;
-        }
-        if *queued_txs >= QUEUE_CAPACITY_TXS {
-            *min_key_cache = priority_queue
-                .first_key_value()
-                .map(|(k, _)| *k)
-                .unwrap_or(TransactionPriorityId::MAX);
-        }
+    if priority_queue.len() < QUEUE_CAPACITY_TXS {
+        priority_queue.push(queued_tx);
         return;
     }
 
-    let min_key = *min_key_cache;
-
-    if priority_id > min_key {
-        if let Some(dropped_tx) = priority_queue.remove(&min_key) {
-            unsafe { allocator.free_offset(dropped_tx.offset as usize) };
-            stats.packets_dropped_per_sec += 1;
-        }
-        priority_queue.insert(priority_id, region);
-        *min_key_cache = priority_queue
-            .first_key_value()
-            .map(|(k, _)| *k)
-            .unwrap_or(TransactionPriorityId::MAX);
-    } else {
-        unsafe { allocator.free_offset(region.offset as usize) };
-        stats.packets_dropped_per_sec += 1;
-    }
+    unsafe { allocator.free_offset(queued_tx.region.offset as usize) };
+    stats.packets_dropped_per_sec += 1;
 }
 
 fn drain_input(
     sigverify_scheduler_queue: &MpmcConsumer<SigverifySchedulerMessage>,
     allocator: &Allocator,
     priority_queue: &mut PriorityQueue,
-    queued_txs: &mut usize,
     next_priority_index: &mut u64,
     scratch: &mut SchedulerScratch,
     stats: &mut SchedulerStats,
@@ -329,24 +327,16 @@ fn drain_input(
         if scratch.input_batch.is_empty() {
             break;
         }
+
         drained_batches += 1;
         stats.packets_seen_per_sec += scratch.input_batch.len() as u64;
-        let mut min_key_cache = if *queued_txs >= QUEUE_CAPACITY_TXS {
-            priority_queue
-                .first_key_value()
-                .map(|(k, _)| *k)
-                .unwrap_or(TransactionPriorityId::MAX)
-        } else {
-            TransactionPriorityId::MAX
-        };
         for region in scratch.input_batch.drain(..) {
+            stats.seen_message_bytes_per_sec += region.length as u64;
             handle_received_packet(
                 allocator,
                 region,
                 priority_queue,
-                queued_txs,
                 next_priority_index,
-                &mut min_key_cache,
                 stats,
             );
         }
@@ -357,153 +347,186 @@ fn schedule_queued(
     allocator: &Allocator,
     num_workers: usize,
     priority_queue: &mut PriorityQueue,
-    queued_txs: &mut usize,
     thread_aware_locks: &mut ThreadAwareAccountLocks,
     round_robin_worker: &mut usize,
     scheduler_to_worker_queues: &mut [SpscProducer<SchedulerToWorkerMessage>],
-    shutdown_requested: &AtomicBool,
     scratch: &mut SchedulerScratch,
     stats: &mut SchedulerStats,
 ) {
-    if *queued_txs == 0 {
+    if priority_queue.is_empty() {
         return;
     }
 
     scratch.clear();
-    let schedule_deadline = Instant::now() + MAX_SCHEDULE_DURATION;
     let mut selected_txs = 0usize;
-    let max_selected_txs = DISPATCH_BATCH_SIZE_PER_WORKER * num_workers;
-    let scan_budget = *queued_txs;
-    let mut scanned_txs = 0usize;
+    let mut iterations = 0usize;
+    let mut allocation_failed = false;
 
-    for (priority_id, tx) in priority_queue.iter().rev() {
-        if selected_txs >= max_selected_txs
-            || scanned_txs >= scan_budget
-            || Instant::now() >= schedule_deadline
-        {
+    while selected_txs < MAX_SCHEDULE_SELECTED_TXS
+        && iterations < MAX_SCHEDULE_ITERATIONS
+        && !priority_queue.is_empty()
+    {
+        iterations += 1;
+        let Some(queued_tx) = priority_queue.pop() else {
             break;
-        }
-        scanned_txs += 1;
+        };
 
-        let tx_view = transaction_view_from_message(allocator, tx);
+        let tx_view = transaction_view_from_message(allocator, &queued_tx.region);
         let maybe_thread = thread_aware_locks
             .try_lock_accounts(
                 tx_view.write_locks(),
                 std::iter::empty(),
                 ThreadSet::any(num_workers),
                 |schedulable_threads| {
-                    select_thread_round_robin(schedulable_threads, round_robin_worker, num_workers)
+                    select_thread_round_robin(
+                        schedulable_threads,
+                        round_robin_worker,
+                        &scratch.worker_batches,
+                        num_workers,
+                    )
                 },
             )
             .ok();
 
         if let Some(thread_id) = maybe_thread {
-            if scratch.worker_batches[thread_id].len() < DISPATCH_BATCH_SIZE_PER_WORKER {
-                scratch.worker_batches[thread_id].push((*priority_id, *tx));
-                scratch.selected_keys.push(*priority_id);
-                selected_txs += 1;
-            } else {
-                thread_aware_locks.unlock_accounts(
-                    tx_view.write_locks(),
-                    std::iter::empty(),
+            let worker_batch = &mut scratch.worker_batches[thread_id];
+            worker_batch.push(queued_tx);
+            selected_txs += 1;
+
+            if worker_batch.len() == DISPATCH_BATCH_SIZE_PER_WORKER {
+                if !dispatch_worker_batch(
+                    allocator,
+                    worker_batch,
                     thread_id,
-                );
-            }
-        }
-    }
-
-    for priority_id in scratch.selected_keys.iter().copied() {
-        if priority_queue.remove(&priority_id).is_some() {
-            *queued_txs -= 1;
-        }
-    }
-
-    for (worker_index, batch) in scratch.worker_batches.iter_mut().enumerate() {
-        if batch.is_empty() {
-            continue;
-        }
-
-        if Instant::now() >= schedule_deadline {
-            for (priority_id, tx) in batch.drain(..) {
-                let tx_view = transaction_view_from_message(allocator, &tx);
-                thread_aware_locks.unlock_accounts(
-                    tx_view.write_locks(),
-                    std::iter::empty(),
-                    worker_index,
-                );
-                priority_queue.insert(priority_id, tx);
-                *queued_txs += 1;
-            }
-            continue;
-        }
-
-        let alloc_size = batch.len() * size_of::<TransactionItem>();
-        let alloc_ptr = loop {
-            if Instant::now() >= schedule_deadline {
-                break None;
-            }
-            if let Some(ptr) = allocator.allocate(alloc_size as u32) {
-                break Some(ptr);
-            }
-            allocator.clean_remote_free_lists();
-            if shutdown_requested.load(Ordering::Relaxed) {
-                break None;
-            }
-            std::hint::spin_loop();
-        };
-
-        let Some(alloc_ptr) = alloc_ptr else {
-            for (priority_id, tx) in batch.drain(..) {
-                let tx_view = transaction_view_from_message(allocator, &tx);
-                thread_aware_locks.unlock_accounts(
-                    tx_view.write_locks(),
-                    std::iter::empty(),
-                    worker_index,
-                );
-                priority_queue.insert(priority_id, tx);
-                *queued_txs += 1;
-            }
-            continue;
-        };
-
-        let tx_items = alloc_ptr.cast::<TransactionItem>().as_ptr();
-        for (i, (_, packet)) in batch.iter().enumerate() {
-            unsafe {
-                tx_items.add(i).write(TransactionItem {
-                    transaction_offset: packet.offset,
-                    transaction_length: packet.length,
-                });
-            }
-        }
-
-        let batch_offset = unsafe { allocator.offset(alloc_ptr) };
-        let message = SchedulerToWorkerMessage {
-            flags: 0,
-            num_transactions: batch.len() as u8,
-            transaction_batch_offset: batch_offset as u64,
-        };
-
-        let producer = &mut scheduler_to_worker_queues[worker_index];
-        producer.sync();
-        match producer.try_write(message) {
-            Ok(()) => {
-                producer.commit();
-                stats.packets_sent_per_sec += batch.len() as u64;
-                stats.batches_sent_per_sec += 1;
-            }
-            Err(_returned) => {
-                for (priority_id, tx) in batch {
-                    let tx_view = transaction_view_from_message(allocator, tx);
-                    thread_aware_locks.unlock_accounts(
-                        tx_view.write_locks(),
-                        std::iter::empty(),
-                        worker_index,
-                    );
-                    priority_queue.insert(*priority_id, *tx);
-                    *queued_txs += 1;
+                    scheduler_to_worker_queues,
+                    priority_queue,
+                    &mut scratch.deferred,
+                    thread_aware_locks,
+                    stats,
+                ) {
+                    allocation_failed = true;
+                    break;
                 }
-                unsafe { allocator.free_offset(batch_offset) };
             }
+        } else {
+            scratch.deferred.push(queued_tx);
+            stats.lock_conflict_deferred_per_sec += 1;
+        }
+    }
+
+    if allocation_failed {
+        for (worker_index, batch) in scratch.worker_batches.iter_mut().enumerate() {
+            unlock_and_defer_batch(
+                allocator,
+                batch,
+                worker_index,
+                &mut scratch.deferred,
+                thread_aware_locks,
+            );
+        }
+    } else {
+        for (worker_index, batch) in scratch.worker_batches.iter_mut().enumerate() {
+            let _ = dispatch_worker_batch(
+                allocator,
+                batch,
+                worker_index,
+                scheduler_to_worker_queues,
+                priority_queue,
+                &mut scratch.deferred,
+                thread_aware_locks,
+                stats,
+            );
+        }
+    }
+
+    for queued_tx in scratch.deferred.drain(..) {
+        priority_queue.push(queued_tx);
+    }
+}
+
+fn unlock_and_defer_batch(
+    allocator: &Allocator,
+    batch: &mut Vec<QueuedTx>,
+    worker_index: usize,
+    deferred: &mut Vec<QueuedTx>,
+    thread_aware_locks: &mut ThreadAwareAccountLocks,
+) {
+    for queued_tx in batch.drain(..) {
+        let tx_view = transaction_view_from_message(allocator, &queued_tx.region);
+        thread_aware_locks.unlock_accounts(
+            tx_view.write_locks(),
+            std::iter::empty(),
+            worker_index,
+        );
+        deferred.push(queued_tx);
+    }
+}
+
+fn dispatch_worker_batch(
+    allocator: &Allocator,
+    batch: &mut Vec<QueuedTx>,
+    worker_index: usize,
+    scheduler_to_worker_queues: &mut [SpscProducer<SchedulerToWorkerMessage>],
+    priority_queue: &mut PriorityQueue,
+    deferred: &mut Vec<QueuedTx>,
+    thread_aware_locks: &mut ThreadAwareAccountLocks,
+    stats: &mut SchedulerStats,
+) -> bool {
+    if batch.is_empty() {
+        return true;
+    }
+
+    let alloc_size = batch.len() * size_of::<TransactionItem>();
+    let Some(alloc_ptr) = allocator.allocate(alloc_size as u32) else {
+        unlock_and_defer_batch(
+            allocator,
+            batch,
+            worker_index,
+            deferred,
+            thread_aware_locks,
+        );
+        return false;
+    };
+
+    let tx_items = alloc_ptr.cast::<TransactionItem>().as_ptr();
+    for (i, queued_tx) in batch.iter().enumerate() {
+        unsafe {
+            tx_items.add(i).write(TransactionItem {
+                transaction_offset: queued_tx.region.offset,
+                transaction_length: queued_tx.region.length,
+            });
+        }
+    }
+
+    let batch_offset = unsafe { allocator.offset(alloc_ptr) };
+    let message = SchedulerToWorkerMessage {
+        flags: 0,
+        num_transactions: batch.len() as u8,
+        transaction_batch_offset: batch_offset as u64,
+    };
+
+    let producer = &mut scheduler_to_worker_queues[worker_index];
+    producer.sync();
+    match producer.try_write(message) {
+        Ok(()) => {
+            producer.commit();
+            stats.packets_sent_per_sec += batch.len() as u64;
+            stats.batches_sent_per_sec += 1;
+            batch.clear();
+            true
+        }
+        Err(_returned) => {
+            for queued_tx in batch.drain(..) {
+                let tx_view = transaction_view_from_message(allocator, &queued_tx.region);
+                thread_aware_locks.unlock_accounts(
+                    tx_view.write_locks(),
+                    std::iter::empty(),
+                    worker_index,
+                );
+                priority_queue.push(queued_tx);
+            }
+            unsafe { allocator.free_offset(batch_offset) };
+            true
         }
     }
 }
@@ -551,7 +574,7 @@ fn process_worker_responses(
 fn maybe_print_stats(
     next_stats: &mut Instant,
     allocator: &Allocator,
-    queued_txs: usize,
+    priority_queue_len: usize,
     stats: &mut SchedulerStats,
 ) {
     let now = Instant::now();
@@ -560,11 +583,13 @@ fn maybe_print_stats(
     }
 
     println!(
-        "[SCHEDULER] packets_seen_per_sec={}, packets_sent_per_sec={}, packets_dropped_per_sec={}, queued_txs={}, batches_sent_per_sec={}, batches_received_back_per_sec={}, outstanding_allocation_bytes={}",
+        "[SCHEDULER] packets_seen_per_sec={}, seen_message_bytes_per_sec={}, packets_sent_per_sec={}, packets_dropped_per_sec={}, lock_conflict_deferred_per_sec={}, queued_txs={}, batches_sent_per_sec={}, batches_received_back_per_sec={}, outstanding_allocation_bytes={}",
         stats.packets_seen_per_sec,
+        stats.seen_message_bytes_per_sec,
         stats.packets_sent_per_sec,
         stats.packets_dropped_per_sec,
-        queued_txs,
+        stats.lock_conflict_deferred_per_sec,
+        priority_queue_len,
         stats.batches_sent_per_sec,
         stats.batches_received_back_per_sec,
         allocator.outstanding_allocation_bytes()
@@ -606,8 +631,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut next_stats = Instant::now() + Duration::from_secs(1);
     let mut stats = SchedulerStats::default();
     let mut round_robin_worker = 0usize;
-    let mut priority_queue: PriorityQueue = BTreeMap::new();
-    let mut queued_txs: usize = 0;
+    let mut priority_queue: PriorityQueue = BinaryHeap::with_capacity(QUEUE_CAPACITY_TXS);
     let mut next_priority_index: u64 = u64::MAX;
     let mut thread_aware_locks = ThreadAwareAccountLocks::new(num_workers);
     let mut scratch = SchedulerScratch::new(num_workers);
@@ -618,7 +642,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             &sigverify_scheduler_queue,
             &allocator,
             &mut priority_queue,
-            &mut queued_txs,
             &mut next_priority_index,
             &mut scratch,
             &mut stats,
@@ -627,11 +650,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             &allocator,
             num_workers,
             &mut priority_queue,
-            &mut queued_txs,
             &mut thread_aware_locks,
             &mut round_robin_worker,
             &mut scheduler_to_worker_queues,
-            &shutdown_requested,
             &mut scratch,
             &mut stats,
         );
@@ -641,7 +662,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut thread_aware_locks,
             &mut stats,
         );
-        maybe_print_stats(&mut next_stats, &allocator, queued_txs, &mut stats);
+        maybe_print_stats(&mut next_stats, &allocator, priority_queue.len(), &mut stats);
 
         std::hint::spin_loop();
     }
