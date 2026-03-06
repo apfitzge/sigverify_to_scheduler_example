@@ -1,4 +1,4 @@
-use crate::core_status_sender::spawn_core_scheduler_status_sender;
+use crate::core_status_sender::{CoreStatusRecoveryState, spawn_core_scheduler_status_sender};
 use crate::internal_workers::spawn_internal_workers;
 use crate::process::{
     MonitorOutcome, RestartCause, apply_process_affinity_mask, monitor_processes,
@@ -125,6 +125,7 @@ pub fn run_orchestration_loop(
     let mut binary_selection = BinarySelection::default();
     let mut pending_generation_change: Option<GenerationChangeInfo> = None;
     let mut generation_id: u64 = 0;
+    let mut core_status_recovery_state = CoreStatusRecoveryState::default();
 
     while !shutdown_requested.load(Ordering::Relaxed) {
         restart_requested.store(false, Ordering::Relaxed);
@@ -136,6 +137,7 @@ pub fn run_orchestration_loop(
             &binary_selection,
             generation_id,
             pending_generation_change.take(),
+            &mut core_status_recovery_state,
             &shutdown_requested,
             &restart_requested,
         )?;
@@ -167,6 +169,7 @@ fn run_generation(
     binary_selection: &BinarySelection,
     generation_id: u64,
     generation_change: Option<GenerationChangeInfo>,
+    core_status_recovery_state: &mut CoreStatusRecoveryState,
     shutdown_requested: &Arc<AtomicBool>,
     restart_requested: &Arc<AtomicBool>,
 ) -> Result<MonitorOutcome, Box<dyn Error>> {
@@ -195,6 +198,7 @@ fn run_generation(
         resources.ingress_sigverify_queue_region.file.as_raw_fd(),
         resources.slot_verification_queue_region.file.as_raw_fd(),
         resources.slot_replay_complete_queue_region.file.as_raw_fd(),
+        std::mem::take(core_status_recovery_state),
         Arc::clone(&core_status_shutdown),
     )?;
 
@@ -234,7 +238,7 @@ fn run_generation(
     })();
 
     core_status_shutdown.store(true, Ordering::Relaxed);
-    core_status_sender
+    *core_status_recovery_state = core_status_sender
         .join()
         .map_err(|_| "core status sender thread panicked")?;
     shutdown_and_join_workers(worker_shutdown, internal_workers)?;
